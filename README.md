@@ -16,11 +16,17 @@ You need Rust 1.89 or later. The tests also need a C compiler, because they buil
 
 ```console
 cargo run -- info file.db
+cargo run -- tables file.db
+cargo run -- dump file.db users
+cargo run -- find file.db users 42
 cargo run -- record 04 00 17 01 67 72 61 63 65 55
 cargo test
 ```
 
 - `info` shows the header of a SQLite database.
+- `tables` lists the tables, with the size of their trees.
+- `dump` prints the stored values of every row in a table.
+- `find` searches for one rowid and shows the pages that it visits.
 - `record` decodes the bytes of one row.
 
 ## Progress
@@ -29,8 +35,8 @@ cargo test
 |------|-------|--------|
 | 0 | [Plan and big picture](docs/lessons/00-big-picture.md) | Done |
 | 1 | [Bytes on disk](docs/lessons/01-bytes-on-disk.md) | Done |
-| 2 | Read a B-tree | Next |
-| 3 | The pager | |
+| 2 | [Read a B-tree](docs/lessons/02-read-a-b-tree.md) | Done |
+| 3 | The pager | Next |
 | 4 | Write a B-tree | |
 | 5 | Parse SQL | |
 | 6 | The bytecode machine | |

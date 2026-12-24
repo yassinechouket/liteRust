@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Step 1 is finished, so only the `format` module exists today.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 and 2 are finished. The modules `format` and `btree` exist today, and `pager` has a first version that only reads.
 
 ## Layers
 
@@ -41,8 +41,10 @@ Each layer calls only the layer below it.
   |  io        disk file, memory file, faulty test file   |  steps 3, 8, 11
   +-------------------------------------------------------+
 
-     format    varint, record, header, page layout           step 1
+     format    varint, record, header, page and cell layout  step 1, 2
                (used by btree, pager, and wal)
+     schema    the list of tables, read from sqlite_schema   step 2
+     database  opens a file and finds a table by its name    step 2
 ```
 
 ## What each boundary hides
