@@ -15,6 +15,10 @@ pub enum Error {
     NotADatabase(&'static str),
     /// The header is valid, but the rest of the file does not match it (`SQLITE_CORRUPT`).
     Corrupt(&'static str),
+    /// The file is valid, but it uses something that liteRust cannot read.
+    Unsupported(&'static str),
+    /// The database has no table with this name.
+    NoSuchTable(String),
 }
 
 impl fmt::Display for Error {
@@ -23,6 +27,8 @@ impl fmt::Display for Error {
             Self::Io(err) => write!(f, "{err}"),
             Self::NotADatabase(why) => write!(f, "file is not a database: {why}"),
             Self::Corrupt(why) => write!(f, "database is corrupt: {why}"),
+            Self::Unsupported(why) => write!(f, "not supported: {why}"),
+            Self::NoSuchTable(name) => write!(f, "no such table: {name}"),
         }
     }
 }
@@ -31,7 +37,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::NotADatabase(_) | Self::Corrupt(_) => None,
+            _ => None,
         }
     }
 }

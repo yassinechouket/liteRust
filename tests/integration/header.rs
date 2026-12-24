@@ -205,12 +205,7 @@ fn counters_follow_the_changes_of_sqlite() {
 
 #[test]
 fn reserved_space_shortens_every_page() {
-    let db = TempDb::create("reserved", "PRAGMA user_version = 1");
-    let mut file = db.read();
-    file[20] = 32;
-    file[105..107].copy_from_slice(&(4096u16 - 32).to_be_bytes()); // the empty cell area
-    db.write(&file);
-
+    let db = TempDb::with_reserved_space("reserved", 4096, 32);
     let conn = db.connect();
     conn.execute_batch("CREATE TABLE t(a)").unwrap();
     assert_eq!(pragma::<String>(&conn, "integrity_check"), "ok");

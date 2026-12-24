@@ -9,8 +9,11 @@ liteRust reads and writes the real SQLite file format. That choice gives every s
 1. Build one layer.
 2. Write its lesson in `docs/lessons/`.
 3. Test it. Every step from step 1 onward has unit tests, a comparison against real SQLite, and a run of the actual program.
-4. Commit it, tag it `step-NN`, and push it.
-5. Stop and wait for permission to start the next step.
+4. Commit it on the `developer` branch, push that branch, and open a pull request to `main`.
+5. Stop and wait. The next step starts after the pull request is reviewed and permission is given.
+6. After the merge, tag the step as `step-NN`.
+
+Steps 0 and 1 went directly to `main`, before this rule existed.
 
 The tags let you study one step at a time. For example, `git diff step-03 step-04` shows everything that step 4 added.
 
@@ -50,8 +53,8 @@ The project has three parts. You can stop after any step and still have somethin
 
 - **Build.** Cell parsing, a cursor that remembers its path from the root, overflow pages, and the `sqlite_schema` table.
 - **Algorithms.** Binary search inside a page, descent from root to leaf, in-order traversal with a stack.
-- **Commands.** `literust tables file.db` and `literust dump file.db users`
-- **Limit.** We refuse databases that store text as UTF-16.
+- **Commands.** `literust tables file.db`, `literust dump file.db users`, and `literust find file.db users 42`
+- **Limits.** We refuse UTF-16 databases, text that is not valid UTF-8, and databases with changes in a `-wal` or `-journal` file. `dump` shows the stored values and not the result of a `SELECT`. For example, an `INTEGER PRIMARY KEY` is `NULL`, and rows from before an `ALTER TABLE ... ADD COLUMN` are shorter.
 - **Done when.** We print the same rows as SQLite for a table with several tree levels and for values larger than one page.
 
 ### Step 3. The pager

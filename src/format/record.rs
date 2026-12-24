@@ -129,14 +129,29 @@ impl SerialType {
     }
 }
 
+/// The longest record header that SQLite accepts, in bytes.
+///
+/// It has room for 32,768 columns with types of 3 bytes, and 3 bytes for the length.
+/// One byte of header can become a [`Value`] of 32 bytes, so without this limit a
+/// damaged file could use much more memory than its own size.
+const MAX_HEADER_LEN: usize = 32_768 * 3 + 3;
+
 /// Decodes a record from a UTF-8 database into its values.
 ///
-/// Text that is not valid UTF-8 is an error, as in Turso. SQLite returns such text unchanged.
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] for text that is not valid UTF-8. Turso also
+/// rejects it, and SQLite returns it unchanged.
 pub fn decode(record: &[u8]) -> Result<Vec<Value>> {
     const BAD_HEADER: Error = Error::Corrupt("record header is cut short");
 
     let (header_len, used) = varint::read(record).ok_or(BAD_HEADER)?;
     let header_len = usize::try_from(header_len).map_err(|_| BAD_HEADER)?;
+    if header_len > MAX_HEADER_LEN {
+        return Err(Error::Corrupt(
+            "a record header is longer than SQLite allows",
+        ));
+    }
     let mut types = record.get(used..header_len).ok_or(BAD_HEADER)?;
     let mut body = &record[header_len..];
 
@@ -181,7 +196,8 @@ fn decode_value(serial_type: SerialType, content: &[u8]) -> Result<Value> {
         }
         SerialType::Blob(_) => Value::Blob(content.to_vec()),
         SerialType::Text(_) => {
-            let text = str::from_utf8(content).map_err(|_| Error::Corrupt("text is not UTF-8"))?;
+            let text = str::from_utf8(content)
+                .map_err(|_| Error::Unsupported("a text is not valid UTF-8"))?;
             Value::Text(text.to_owned())
         }
     })
@@ -258,7 +274,7 @@ mod tests {
 
     #[test]
     fn rejects_broken_records() {
-        let cases: [(&str, &[u8]); 9] = [
+        let cases: [(&str, &[u8]); 8] = [
             ("no bytes", &[]),
             ("header length 0", &[0]),
             ("header longer than the record", &[5, 1]),
@@ -270,7 +286,6 @@ mod tests {
             ("reserved type 11", &[2, 11]),
             ("body too short", &[2, 2, 0x01]),
             ("body too long", &[2, 1, 0x01, 0x02]),
-            ("text that is not UTF-8", &[2, 15, 0xff]),
         ];
         for (name, record) in cases {
             let result = decode(record);
@@ -279,6 +294,24 @@ mod tests {
                 "{name}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn text_must_be_utf8() {
+        let result = decode(&[2, 15, 0xff]);
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    }
+
+    #[test]
+    fn the_header_has_the_same_limit_as_in_sqlite() {
+        let nulls = |header_len: usize| {
+            let mut record = Vec::new();
+            varint::write(header_len as u64, &mut record);
+            record.resize(header_len, 0);
+            record
+        };
+        assert_eq!(decode(&nulls(98_307)).unwrap().len(), 98_304);
+        assert!(matches!(decode(&nulls(98_308)), Err(Error::Corrupt(_))));
     }
 
     #[test]

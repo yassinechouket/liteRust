@@ -2,36 +2,56 @@
 
 use std::env;
 use std::error::Error as StdError;
-use std::ffi::OsString;
-use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write as _};
+use std::ffi::{OsStr, OsString};
+use std::fmt::Display;
+use std::fs;
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use literust::format::header::{self, AutoVacuum, DatabaseHeader, JournalMode, TextEncoding};
+use literust::btree::TableCursor;
+use literust::format::header::{AutoVacuum, DatabaseHeader, JournalMode, TextEncoding};
 use literust::format::page::{PageHeader, PageKind, PageNo};
 use literust::format::record;
-use literust::{Error, Result};
+use literust::pager::{Pager, SideFile};
+use literust::schema::{ObjectKind, SCHEMA_TABLE};
+use literust::{Database, Error};
 
 const USAGE: &str = "\
 Usage:
-  literust info <file.db>      Show the database header and the header of page 1
-  literust record <hex bytes>  Decode one record, such as: 04 00 17 01 67 72 61 63 65 55
+  literust info <file.db>                  Show the database header and the header of page 1
+  literust tables <file.db>                List the tables with the size of their trees
+  literust dump <file.db> <table>          Print the stored values of every row
+  literust find <file.db> <table> <rowid>  Search for one row and show the pages on the way
+  literust record <hex bytes>              Decode one record, such as: 04 00 17 01 67 72 61 63 65 55
 ";
+
+type CliResult = Result<(), Box<dyn StdError>>;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let output = match args.split_first() {
-        Some((command, [path])) if command == "info" => info(Path::new(path)).map_err(Into::into),
-        Some((command, hex)) if command == "record" && !hex.is_empty() => decode_record(hex),
+    let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let command = args.first().and_then(|command| command.to_str());
+
+    let mut out = BufWriter::new(io::stdout().lock());
+    let result = match (command, args.get(1..).unwrap_or_default()) {
+        (Some("info"), [path]) => info(&mut out, Path::new(path)),
+        (Some("tables"), [path]) => tables(&mut out, Path::new(path)),
+        (Some("dump"), [path, table]) => dump(&mut out, Path::new(path), table),
+        (Some("find"), [path, table, rowid]) => find(&mut out, Path::new(path), table, rowid),
+        (Some("record"), hex) if !hex.is_empty() => decode_record(&mut out, hex),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
         }
     };
-    match output.and_then(|text| Ok(io::stdout().write_all(text.as_bytes())?)) {
+    // Rows that were read before an error are still worth showing.
+    let result = result.and(out.flush().map_err(Into::into));
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader has seen enough, for example in `literust dump ... | head`.
+        Err(err) if is_broken_pipe(err.as_ref()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -39,52 +59,134 @@ fn main() -> ExitCode {
     }
 }
 
-fn info(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
+fn is_broken_pipe(err: &(dyn StdError + 'static)) -> bool {
+    err.downcast_ref::<io::Error>()
+        .is_some_and(|err| err.kind() == ErrorKind::BrokenPipe)
+}
+
+fn info(out: &mut impl Write, path: &Path) -> CliResult {
+    let file_len = fs::metadata(path).map_err(Error::Io)?.len();
     if file_len == 0 {
-        return Ok("empty file: SQLite accepts it as a database with no tables\n".to_owned());
+        writeln!(
+            out,
+            "empty file: SQLite accepts it as a database with no tables"
+        )?;
+        return Ok(());
     }
+    let pager = Pager::open(path)?;
+    let root = PageHeader::parse(PageNo::FIRST, &pager.read_page(PageNo::FIRST)?)?;
 
-    let mut start = [0; header::LEN];
-    file.read_exact(&mut start)
-        .map_err(|err| match err.kind() {
-            ErrorKind::UnexpectedEof => Error::NotADatabase("it is shorter than 100 bytes"),
-            _ => Error::Io(err),
-        })?;
-    let db = DatabaseHeader::parse(&start)?;
-    let wal_has_data = wal_has_data(path);
-    if db.is_truncated(file_len) && !wal_has_data {
-        return Err(Error::Corrupt(
-            "the file has fewer pages than its header says",
-        ));
+    describe_header(out, pager.header(), file_len)?;
+    match pager.side_file() {
+        None => {}
+        Some(SideFile::Wal) => {
+            writeln!(
+                out,
+                "note: the -wal file may hold newer changes than these numbers"
+            )?;
+        }
+        Some(SideFile::HotJournal) => {
+            writeln!(
+                out,
+                "note: the -journal file shows an unfinished transaction"
+            )?;
+        }
     }
-
-    let page_size = db.page_size.get();
-    let mut page = start.to_vec();
-    file.take(u64::from(page_size) - header::LEN as u64)
-        .read_to_end(&mut page)?;
-    if page.len() < page_size as usize {
-        return Err(Error::Corrupt("the file ends inside page 1"));
-    }
-    let root = PageHeader::parse(PageNo::FIRST, &page)?;
-
-    let mut out = String::new();
-    describe_header(&mut out, &db, file_len);
-    if wal_has_data {
-        out.push_str("note: the -wal file may hold newer changes than these numbers\n");
-    }
-    describe_root(&mut out, &root);
-    Ok(out)
+    describe_root(out, &root)?;
+    Ok(())
 }
 
-fn wal_has_data(path: &Path) -> bool {
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    fs::metadata(wal).is_ok_and(|meta| meta.len() > 0)
+fn tables(out: &mut impl Write, path: &Path) -> CliResult {
+    let db = Database::open(path)?;
+    let schema = db.schema()?;
+    let mut tables = vec![(SCHEMA_TABLE, db.table(SCHEMA_TABLE))];
+    for object in &schema {
+        if object.kind == ObjectKind::Table {
+            tables.push((&object.name, db.rows(object)));
+        }
+    }
+
+    let widths = tables.iter().map(|(name, _)| name.chars().count());
+    let width = widths.max().unwrap_or(0);
+    writeln!(
+        out,
+        "{:<width$}  {:>9}  {:>6}  {:>9}",
+        "table", "root page", "levels", "rows"
+    )?;
+    for (name, table) in tables {
+        match table {
+            Ok(mut table) => {
+                let (levels, rows) = measure(&mut table)?;
+                let root = table.root().get();
+                writeln!(out, "{name:<width$}  {root:>9}  {levels:>6}  {rows:>9}")?;
+            }
+            Err(err @ Error::Unsupported(_)) => writeln!(out, "{name:<width$}  {err}")?,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
-fn describe_header(out: &mut String, db: &DatabaseHeader, file_len: u64) {
+/// Returns the number of levels in the tree and the number of rows.
+fn measure(table: &mut TableCursor<'_>) -> literust::Result<(usize, u64)> {
+    if !table.first()? {
+        return Ok((1, 0)); // an empty table is one empty page
+    }
+    let levels = table.path().count();
+    let mut rows = 1;
+    while table.advance()? {
+        rows += 1;
+    }
+    Ok((levels, rows))
+}
+
+fn dump(out: &mut impl Write, path: &Path, table: &OsStr) -> CliResult {
+    let db = Database::open(path)?;
+    let mut table = db.table(&table.to_string_lossy())?;
+    table.first()?;
+    while write_row(out, &table)? {
+        table.advance()?;
+    }
+    Ok(())
+}
+
+fn find(out: &mut impl Write, path: &Path, table: &OsStr, rowid: &OsStr) -> CliResult {
+    let rowid: i64 = rowid
+        .to_str()
+        .and_then(|rowid| rowid.parse().ok())
+        .ok_or("a rowid must be a 64-bit integer")?;
+    let db = Database::open(path)?;
+    let mut table = db.table(&table.to_string_lossy())?;
+
+    if !table.seek(rowid)? {
+        match table.rowid() {
+            Some(next) => writeln!(out, "no row {rowid}, the next one is {next}")?,
+            None => writeln!(out, "no row {rowid}, and no row after it")?,
+        }
+        return Ok(());
+    }
+    let pages: Vec<String> = table.path().map(|page| page.get().to_string()).collect();
+    writeln!(out, "pages  {}", pages.join(" -> "))?;
+    write_row(out, &table)?;
+    Ok(())
+}
+
+/// Writes the current row. Returns false if the cursor is not on a row.
+fn write_row(out: &mut impl Write, table: &TableCursor<'_>) -> Result<bool, Box<dyn StdError>> {
+    let (Some(rowid), Some(record)) = (table.rowid(), table.record()?) else {
+        return Ok(false);
+    };
+    let values = record::decode(&record)?;
+    write!(out, "{rowid}  (")?;
+    for (i, value) in values.iter().enumerate() {
+        let separator = if i == 0 { "" } else { ", " };
+        write!(out, "{separator}{value}")?;
+    }
+    writeln!(out, ")")?;
+    Ok(true)
+}
+
+fn describe_header(out: &mut impl Write, db: &DatabaseHeader, file_len: u64) -> io::Result<()> {
     let journal = match db.journal_mode {
         JournalMode::Rollback => "rollback journal",
         JournalMode::Wal => "write-ahead log",
@@ -107,31 +209,31 @@ fn describe_header(out: &mut String, db: &DatabaseHeader, file_len: u64) {
         version % 1000
     );
 
-    line(out, "file size", format_args!("{file_len} bytes"));
+    line(out, "file size", format_args!("{file_len} bytes"))?;
     line(
         out,
         "page size",
         format_args!("{} bytes", db.page_size.get()),
-    );
-    line(out, "pages", db.pages_in_file(file_len));
-    line(out, "free pages", db.freelist_count);
+    )?;
+    line(out, "pages", db.pages_in_file(file_len))?;
+    line(out, "free pages", db.freelist_count)?;
     line(
         out,
         "reserved space",
         format_args!("{} bytes per page", db.reserved_space),
-    );
-    line(out, "journal", journal);
-    line(out, "text encoding", encoding);
-    line(out, "auto vacuum", auto_vacuum);
-    line(out, "change counter", db.change_counter);
-    line(out, "schema cookie", db.schema_cookie);
-    line(out, "schema format", db.schema_format);
-    line(out, "user version", db.user_version);
-    line(out, "application id", db.application_id);
-    line(out, "written by", written_by);
+    )?;
+    line(out, "journal", journal)?;
+    line(out, "text encoding", encoding)?;
+    line(out, "auto vacuum", auto_vacuum)?;
+    line(out, "change counter", db.change_counter)?;
+    line(out, "schema cookie", db.schema_cookie)?;
+    line(out, "schema format", db.schema_format)?;
+    line(out, "user version", db.user_version)?;
+    line(out, "application id", db.application_id)?;
+    line(out, "written by", written_by)
 }
 
-fn describe_root(out: &mut String, root: &PageHeader) {
+fn describe_root(out: &mut impl Write, root: &PageHeader) -> io::Result<()> {
     let kind = match root.kind {
         PageKind::TableLeaf => "table leaf".to_owned(),
         PageKind::IndexLeaf => "index leaf".to_owned(),
@@ -142,18 +244,18 @@ fn describe_root(out: &mut String, root: &PageHeader) {
             format!("index interior, right child is page {}", right_child.get())
         }
     };
-    out.push_str("\npage 1, the root of sqlite_schema\n");
-    line(out, "kind", kind);
-    line(out, "cells", root.cell_count);
-    line(out, "cells start at", root.content_start);
-    line(out, "gap", format_args!("{} bytes", root.gap()));
+    writeln!(out, "\npage 1, the root of sqlite_schema")?;
+    line(out, "kind", kind)?;
+    line(out, "cells", root.cell_count)?;
+    line(out, "cells start at", root.content_start)?;
+    line(out, "gap", format_args!("{} bytes", root.gap()))
 }
 
-fn line(out: &mut String, name: &str, value: impl std::fmt::Display) {
-    writeln!(out, "{name:<16}{value}").expect("writing to a String cannot fail");
+fn line(out: &mut impl Write, name: &str, value: impl Display) -> io::Result<()> {
+    writeln!(out, "{name:<16}{value}")
 }
 
-fn decode_record(hex: &[OsString]) -> std::result::Result<String, Box<dyn StdError>> {
+fn decode_record(out: &mut impl Write, hex: &[&OsStr]) -> CliResult {
     let digits: Vec<u8> = hex
         .iter()
         .flat_map(|arg| arg.as_encoded_bytes())
@@ -171,9 +273,8 @@ fn decode_record(hex: &[OsString]) -> std::result::Result<String, Box<dyn StdErr
         .filter(|_| unpaired.is_empty())
         .ok_or("a record needs pairs of hex digits, such as 0a ff")?;
 
-    let mut out = String::new();
     for (i, value) in record::decode(&bytes)?.iter().enumerate() {
         writeln!(out, "column {i}  {value}")?;
     }
-    Ok(out)
+    Ok(())
 }
