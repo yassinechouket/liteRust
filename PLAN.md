@@ -43,7 +43,7 @@ The project has three parts. You can stop after any step and still have somethin
 
 - **Build.** The Cargo project, the error type, varint encoding, the record format, the 100-byte database header, and the page header.
 - **Algorithms.** Big-endian base-128 varints of 1 to 9 bytes. Serial types, which store the type and the length of a value in one number.
-- **Command.** `literust info file.db`
+- **Commands.** `literust info file.db` and `literust record <hex bytes>`
 - **Done when.** Our header values match the `PRAGMA` output of real SQLite, and records written by SQLite decode to the same values.
 
 ### Step 2. Read a B-tree
@@ -51,6 +51,7 @@ The project has three parts. You can stop after any step and still have somethin
 - **Build.** Cell parsing, a cursor that remembers its path from the root, overflow pages, and the `sqlite_schema` table.
 - **Algorithms.** Binary search inside a page, descent from root to leaf, in-order traversal with a stack.
 - **Commands.** `literust tables file.db` and `literust dump file.db users`
+- **Limit.** We refuse databases that store text as UTF-16.
 - **Done when.** We print the same rows as SQLite for a table with several tree levels and for values larger than one page.
 
 ### Step 3. The pager
@@ -84,6 +85,7 @@ The project has three parts. You can stop after any step and still have somethin
 
 - **Build.** `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`, and column type affinity.
 - **Algorithms.** Rowid selection. Two-pass updates, which prevent a scan from meeting its own changes (the Halloween problem).
+- **Limit.** We write only to databases with schema format 4, because older formats cannot store the 0-byte types for 0 and 1.
 - **Done when.** One SQL script runs in both engines, and SQLite reads the same data from both files.
 - **Known gap.** A crash in the middle of a write can corrupt the file. The lesson shows that failure, and step 8 fixes it.
 

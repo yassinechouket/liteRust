@@ -10,13 +10,26 @@ It is a learning project. Do not store important data in it.
 2. Read [Lesson 0](docs/lessons/00-big-picture.md) and run its lab with `python labs/lesson00_peek.py`.
 3. Use [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) as the map of the design and of the Turso source.
 
+## Use it
+
+You need Rust 1.89 or later. The tests also need a C compiler, because they build real SQLite.
+
+```console
+cargo run -- info file.db
+cargo run -- record 04 00 17 01 67 72 61 63 65 55
+cargo test
+```
+
+- `info` shows the header of a SQLite database.
+- `record` decodes the bytes of one row.
+
 ## Progress
 
 | Step | Topic | Status |
 |------|-------|--------|
 | 0 | [Plan and big picture](docs/lessons/00-big-picture.md) | Done |
-| 1 | Bytes on disk | Next |
-| 2 | Read a B-tree | |
+| 1 | [Bytes on disk](docs/lessons/01-bytes-on-disk.md) | Done |
+| 2 | Read a B-tree | Next |
 | 3 | The pager | |
 | 4 | Write a B-tree | |
 | 5 | Parse SQL | |

@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Step 0 contains no Rust code yet.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Step 1 is finished, so only the `format` module exists today.
 
 ## Layers
 
@@ -76,12 +76,12 @@ enum Value {
 /// A page number. Pages count from 1, so 0 can never be a valid page.
 struct PageNo(NonZeroU32);
 
-/// The first byte of a B-tree page.
+/// What a B-tree page stores. Only interior pages have a right child.
 enum PageKind {
-	IndexInterior, // 0x02
-	TableInterior, // 0x05
-	IndexLeaf,     // 0x0a
-	TableLeaf,     // 0x0d
+	TableLeaf,
+	IndexLeaf,
+	TableInterior { right_child: PageNo },
+	IndexInterior { right_child: PageNo },
 }
 
 /// One bytecode instruction. Each opcode has its own named operands,
