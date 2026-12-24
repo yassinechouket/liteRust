@@ -1,0 +1,35 @@
+# liteRust
+
+liteRust is a small SQL database written in Rust to learn how SQLite and [Turso](https://github.com/tursodatabase/turso) work. It uses the real SQLite file format, so real SQLite can check every result.
+
+It is a learning project. Do not store important data in it.
+
+## Start here
+
+1. Read [PLAN.md](PLAN.md) for the steps.
+2. Read [Lesson 0](docs/lessons/00-big-picture.md) and run its lab with `python labs/lesson00_peek.py`.
+3. Use [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) as the map of the design and of the Turso source.
+
+## Progress
+
+| Step | Topic | Status |
+|------|-------|--------|
+| 0 | [Plan and big picture](docs/lessons/00-big-picture.md) | Done |
+| 1 | Bytes on disk | Next |
+| 2 | Read a B-tree | |
+| 3 | The pager | |
+| 4 | Write a B-tree | |
+| 5 | Parse SQL | |
+| 6 | The bytecode machine | |
+| 7 | Change data with SQL | |
+| 8 | Transactions and recovery | |
+| 9 | Indexes and the planner | |
+| 10 | Sort, group, and join | |
+| 11 | Async I/O and simulation | |
+| 12 | Concurrent writers | |
+
+Each finished step has a git tag, such as `step-00`.
+
+## Credits
+
+The design follows [SQLite](https://www.sqlite.org/) and Turso. The code in this repository is written from scratch.
