@@ -1,0 +1,272 @@
+//! Table B-trees: sorted rows, spread over many pages.
+//!
+//! ```text
+//!                  [ 40 | 90 ]                interior page: rowids and children
+//!                 /     |     \
+//!      [ 7 | 21 | 40 ] [ 55 | 90 ] [ 91 | 120 ]     leaf pages: rows
+//! ```
+//!
+//! An interior cell holds a child and the largest rowid that the child may hold.
+//! Rowids above the last cell are in the right child.
+
+use crate::format::cell::{InteriorCell, LeafCell};
+use crate::format::page::{PageHeader, PageKind, PageNo};
+use crate::pager::Pager;
+use crate::{Error, Result};
+
+/// The deepest tree that we follow, as in SQLite and Turso.
+///
+/// Real trees have 1 to 5 levels. With only three children on each page, 20 levels
+/// already need a billion leaves. A deeper path means that a damaged page points
+/// back to a page above it.
+const MAX_DEPTH: usize = 20;
+
+/// Walks over the rows of one table in rowid order.
+///
+/// A new cursor is not on a row. Call [`first`](Self::first) or
+/// [`seek`](Self::seek) to move it to one. Do the same after an error.
+#[derive(Debug)]
+pub struct TableCursor<'db> {
+    pager: &'db Pager,
+    root: PageNo,
+    /// The pages from the root to the current leaf, with the position in each.
+    path: Vec<Level>,
+    /// The rowid of the current row, or `None` if the cursor is not on a row.
+    rowid: Option<i64>,
+}
+
+#[derive(Debug)]
+struct Level {
+    node: Node,
+    /// The current row on a leaf, or the current child on an interior page.
+    position: usize,
+}
+
+impl<'db> TableCursor<'db> {
+    /// Creates a cursor for the table whose tree starts at `root`.
+    pub fn new(pager: &'db Pager, root: PageNo) -> Self {
+        Self {
+            pager,
+            root,
+            path: Vec::new(),
+            rowid: None,
+        }
+    }
+
+    /// Returns the page where the tree starts.
+    pub fn root(&self) -> PageNo {
+        self.root
+    }
+
+    /// Moves to the first row. Returns false if the table is empty.
+    pub fn first(&mut self) -> Result<bool> {
+        self.reset();
+        self.descend(self.root)?;
+        self.settle(None)
+    }
+
+    /// Moves to the next row. Returns false if there are no more rows.
+    pub fn advance(&mut self) -> Result<bool> {
+        let previous = self.rowid.take();
+        let (Some(leaf), Some(_)) = (self.path.last_mut(), previous) else {
+            return Ok(false);
+        };
+        leaf.position += 1;
+        self.settle(previous)
+    }
+
+    /// Moves to the row with this rowid. Returns false if there is no such row.
+    ///
+    /// Without such a row, the cursor moves to the row with the next larger rowid,
+    /// or to no row if all rowids are smaller.
+    pub fn seek(&mut self, rowid: i64) -> Result<bool> {
+        self.reset();
+        let mut next = Some(self.root);
+        while let Some(page) = next {
+            let level = self.descend(page)?;
+            level.position = level.node.lower_bound(rowid)?;
+            next = level.node.child(level.position)?;
+        }
+        // Every row from here on must have at least this rowid.
+        self.settle(rowid.checked_sub(1))?;
+        Ok(self.rowid == Some(rowid))
+    }
+
+    /// Returns the rowid of the current row, or `None` if the cursor is not on a row.
+    pub fn rowid(&self) -> Option<i64> {
+        self.rowid
+    }
+
+    /// Reads the record of the current row, or `None` if the cursor is not on a row.
+    pub fn record(&self) -> Result<Option<Vec<u8>>> {
+        let (Some(leaf), Some(_)) = (self.path.last(), self.rowid) else {
+            return Ok(None);
+        };
+        let cell = leaf.node.leaf_cell(leaf.position)?;
+        read_record(self.pager, &cell).map(Some)
+    }
+
+    /// Returns the pages from the root to the leaf of the current row.
+    pub fn path(&self) -> impl Iterator<Item = PageNo> {
+        self.path.iter().map(|level| level.node.number)
+    }
+
+    fn reset(&mut self) {
+        self.path.clear();
+        self.rowid = None;
+    }
+
+    /// Reads a page and adds it to the end of the path, at its first position.
+    fn descend(&mut self, page: PageNo) -> Result<&mut Level> {
+        if self.path.len() == MAX_DEPTH {
+            return Err(Error::Corrupt("a table tree is too deep"));
+        }
+        let node = Node::read(self.pager, page)?;
+        if node.positions() == 0 && !self.path.is_empty() {
+            return Err(Error::Corrupt("a leaf below the root is empty"));
+        }
+        self.path.push(Level { node, position: 0 });
+        Ok(self.path.last_mut().expect("a level was just pushed"))
+    }
+
+    /// Moves forward from any position to the nearest row.
+    ///
+    /// Each turn of the loop does one of three things. It stops on a row, goes
+    /// down to a child, or goes up because the current page has nothing left.
+    fn settle(&mut self, previous: Option<i64>) -> Result<bool> {
+        while let Some(level) = self.path.last() {
+            if level.position == level.node.positions() {
+                self.path.pop();
+                if let Some(parent) = self.path.last_mut() {
+                    parent.position += 1;
+                }
+            } else if let Some(child) = level.node.child(level.position)? {
+                self.descend(child)?;
+            } else {
+                let rowid = level.node.rowid(level.position)?;
+                // A damaged file can send us to the same page again. The rowids
+                // then stop growing, so this check also ends endless scans.
+                if previous.is_some_and(|previous| rowid <= previous) {
+                    return Err(Error::Corrupt("rowids are out of order"));
+                }
+                self.rowid = Some(rowid);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// One page of a table tree.
+#[derive(Debug)]
+struct Node {
+    number: PageNo,
+    header: PageHeader,
+    bytes: Vec<u8>,
+}
+
+impl Node {
+    fn read(pager: &Pager, number: PageNo) -> Result<Self> {
+        let bytes = pager.read_page(number)?;
+        let header = PageHeader::parse(number, &bytes)?;
+        if !header.kind.is_table() {
+            return Err(Error::Corrupt("a table tree contains an index page"));
+        }
+        Ok(Self {
+            number,
+            header,
+            bytes,
+        })
+    }
+
+    fn cells(&self) -> usize {
+        self.header.cell_count.into()
+    }
+
+    /// Returns the child for keys above the last cell, or `None` on a leaf.
+    fn right_child(&self) -> Option<PageNo> {
+        match self.header.kind {
+            PageKind::TableInterior { right_child } => Some(right_child),
+            _ => None,
+        }
+    }
+
+    /// Returns how many rows a leaf has, or how many children an interior page has.
+    fn positions(&self) -> usize {
+        self.cells() + usize::from(self.right_child().is_some())
+    }
+
+    /// Returns the child at `position`, or `None` on a leaf.
+    fn child(&self, position: usize) -> Result<Option<PageNo>> {
+        match self.right_child() {
+            None => Ok(None),
+            Some(right_child) if position == self.cells() => Ok(Some(right_child)),
+            Some(_) => Ok(Some(self.interior_cell(position)?.left_child)),
+        }
+    }
+
+    fn rowid(&self, cell: usize) -> Result<i64> {
+        match self.right_child() {
+            None => Ok(self.leaf_cell(cell)?.rowid),
+            Some(_) => Ok(self.interior_cell(cell)?.rowid),
+        }
+    }
+
+    /// Returns the first cell whose rowid is not smaller than `rowid`.
+    ///
+    /// If there is no such cell, returns the number of cells. On an interior page,
+    /// that is the position of the right child, which is where the search continues.
+    fn lower_bound(&self, rowid: i64) -> Result<usize> {
+        let (mut low, mut high) = (0, self.cells());
+        while low < high {
+            let middle = usize::midpoint(low, high);
+            if self.rowid(middle)? < rowid {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Ok(low)
+    }
+
+    fn leaf_cell(&self, index: usize) -> Result<LeafCell<'_>> {
+        LeafCell::parse(self.cell_bytes(index)?, self.bytes.len())
+    }
+
+    fn interior_cell(&self, index: usize) -> Result<InteriorCell> {
+        InteriorCell::parse(self.cell_bytes(index)?)
+    }
+
+    /// Returns the bytes from the start of a cell to the end of the page.
+    fn cell_bytes(&self, index: usize) -> Result<&[u8]> {
+        let at = self.header.cell_pointers_start + 2 * index;
+        let offset = u16::from_be_bytes([self.bytes[at], self.bytes[at + 1]]);
+        if u32::from(offset) < self.header.content_start {
+            return Err(Error::Corrupt("a cell starts before the cell area"));
+        }
+        self.bytes
+            .get(offset.into()..)
+            .ok_or(Error::Corrupt("a cell starts after the end of the page"))
+    }
+}
+
+/// Joins the parts of a record that are on the leaf and on overflow pages.
+fn read_record(pager: &Pager, cell: &LeafCell<'_>) -> Result<Vec<u8>> {
+    // Without this check, a small file with a loop of pages could use 2 GB of memory.
+    if cell.record_len as u64 > pager.page_count() * u64::from(pager.header().page_size.get()) {
+        return Err(Error::Corrupt("a record is larger than the file"));
+    }
+    let mut record = cell.local.to_vec();
+    let mut next = cell.first_overflow_page;
+    while record.len() < cell.record_len {
+        let number = next.ok_or(Error::Corrupt("a chain of overflow pages ends too early"))?;
+        let page = pager.read_page(number)?;
+        let (link, content) = page
+            .split_first_chunk()
+            .expect("a page has at least 480 bytes");
+        let missing = cell.record_len - record.len();
+        record.extend_from_slice(&content[..missing.min(content.len())]);
+        next = PageNo::new(u32::from_be_bytes(*link));
+    }
+    Ok(record)
+}

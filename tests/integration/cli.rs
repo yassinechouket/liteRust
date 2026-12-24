@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use crate::support::TempDb;
 
@@ -88,13 +89,15 @@ fn info_explains_files_that_it_cannot_read() {
 
     db.write(b"");
     assert!(stdout(&info(db.path())).contains("empty file"));
+    let tables = literust(&["tables", db.path().to_str().unwrap()]);
+    assert_error(&tables, "the file is empty");
 
     // This makes a database with one page.
     db.connect()
         .execute_batch("PRAGMA user_version = 1")
         .unwrap();
     db.write(&db.read()[..2000]);
-    assert_error(&info(db.path()), "ends inside page 1");
+    assert_error(&info(db.path()), "ends inside a page");
 }
 
 #[test]
@@ -112,6 +115,99 @@ fn info_notices_missing_pages() {
     // After a crash, the missing pages can be in the log, so this is not an error.
     fs::copy(db.wal_path(), cut.wal_path()).unwrap();
     assert!(stdout(&info(cut.path())).contains("note: the -wal file"));
+}
+
+fn users() -> &'static str {
+    "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
+     INSERT INTO users VALUES (1, 'ada', 36), (2, 'linus', 55), (30, 'grace', 85);"
+}
+
+#[test]
+fn tables_shows_the_size_of_each_tree() {
+    let sql = users().to_owned()
+        + "CREATE TABLE empty(a);
+           CREATE TABLE pairs(a PRIMARY KEY) WITHOUT ROWID;
+           CREATE VIEW adults AS SELECT * FROM users;";
+    let db = TempDb::create("cli_tables", &sql);
+    let expected = "\
+table          root page  levels       rows
+sqlite_schema          1       1          4
+users                  2       1          3
+empty                  3       1          0
+pairs          not supported: the table is WITHOUT ROWID
+";
+    assert_eq!(
+        stdout(&literust(&["tables", db.path().to_str().unwrap()])),
+        expected
+    );
+}
+
+#[test]
+fn dump_prints_stored_values() {
+    let db = TempDb::create("cli_dump", users());
+    let path = db.path().to_str().unwrap();
+    let expected = "1  (NULL, 'ada', 36)\n2  (NULL, 'linus', 55)\n30  (NULL, 'grace', 85)\n";
+    assert_eq!(stdout(&literust(&["dump", path, "users"])), expected);
+    assert_error(
+        &literust(&["dump", path, "nobody"]),
+        "no such table: nobody",
+    );
+}
+
+#[test]
+fn dump_shows_only_what_the_record_holds() {
+    let sql = "CREATE TABLE t(a, twice AS (a * 2), b);
+        INSERT INTO t VALUES (1, 'x');
+        ALTER TABLE t ADD COLUMN c DEFAULT 42;
+        INSERT INTO t VALUES (2, 'y', 3);";
+    let db = TempDb::create("cli_stored", sql);
+    let output = literust(&["dump", db.path().to_str().unwrap(), "t"]);
+    assert_eq!(stdout(&output), "1  (1, 'x')\n2  (2, 'y', 3)\n");
+}
+
+#[test]
+fn dump_prints_whole_lines_before_an_error() {
+    let sql = "CREATE TABLE t(a); INSERT INTO t VALUES ('good'), (CAST(x'636166e9' AS TEXT))";
+    let db = TempDb::create("cli_latin1", sql);
+    let output = literust(&["dump", db.path().to_str().unwrap(), "t"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(str::from_utf8(&output.stdout), Ok("1  ('good')\n"));
+    let error = "error: not supported: a text is not valid UTF-8\n";
+    assert_eq!(str::from_utf8(&output.stderr), Ok(error));
+}
+
+#[test]
+fn find_shows_the_pages_on_the_way() {
+    let db = TempDb::create("cli_find", users());
+    let path = db.path().to_str().unwrap();
+    let find = |rowid: &str| literust(&["find", path, "users", rowid]);
+    assert_eq!(stdout(&find("30")), "pages  2\n30  (NULL, 'grace', 85)\n");
+    assert_eq!(stdout(&find("3")), "no row 3, the next one is 30\n");
+    assert_eq!(stdout(&find("31")), "no row 31, and no row after it\n");
+    assert_error(&find("grace"), "64-bit integer");
+}
+
+#[test]
+fn dump_stops_quietly_when_the_reader_is_gone() {
+    let sql = "CREATE TABLE t(a);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000)
+        INSERT INTO t SELECT 'a line of text' FROM n";
+    let db = TempDb::create("cli_pipe", sql);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_literust"))
+        .args(["dump", db.path().to_str().unwrap(), "t"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut start = [0; 21];
+    let mut reader = child.stdout.take().unwrap();
+    reader.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"1  ('a line of text')");
+    drop(reader);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(str::from_utf8(&output.stderr), Ok(""));
 }
 
 #[test]
@@ -138,6 +234,8 @@ fn wrong_arguments_show_the_usage() {
         &["info"],
         &["record"],
         &["fly", "x"],
+        &["dump", "a"],
+        &["find", "a", "b"],
         &["info", "a", "b"],
     ] {
         let output = literust(args);

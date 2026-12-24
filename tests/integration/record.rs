@@ -1,20 +1,9 @@
 use literust::Value;
 use literust::format::page::{PageHeader, PageKind, PageNo};
 use literust::format::{record, varint};
-use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params_from_iter};
 
-use crate::support::{Rng, TempDb};
-
-fn to_sqlite(value: &Value) -> ValueRef<'_> {
-    match value {
-        Value::Null => ValueRef::Null,
-        Value::Integer(n) => ValueRef::Integer(*n),
-        Value::Real(x) => ValueRef::Real(*x),
-        Value::Text(text) => ValueRef::Text(text.as_bytes()),
-        Value::Blob(bytes) => ValueRef::Blob(bytes),
-    }
-}
+use crate::support::{Rng, TempDb, random_value, to_sqlite};
 
 /// A cell of a table leaf: the record length, the rowid, and the record.
 struct Cell<'a> {
@@ -74,25 +63,6 @@ fn interesting_values() -> Vec<Value> {
     }
     values.push(Value::Text("it's 日本 🦀".into()));
     values
-}
-
-fn random_value(rng: &mut Rng) -> Value {
-    let len = rng.below(70);
-    match rng.below(5) {
-        0 => Value::Null,
-        // The shift gives small and large integers the same chance.
-        1 => Value::Integer(rng.next().cast_signed() >> rng.below(64)),
-        2 => match f64::from_bits(rng.next()) {
-            x if x.is_nan() => Value::Real(0.5),
-            x => Value::Real(x),
-        },
-        3 => Value::Text(
-            (0..len)
-                .map(|_| ['a', 'é', '日', '🦀'][rng.below(4)])
-                .collect(),
-        ),
-        _ => Value::Blob((0..len).map(|_| rng.next().to_le_bytes()[0]).collect()),
-    }
 }
 
 #[test]

@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
-use rusqlite::types::FromSql;
+use literust::format::record;
+use literust::{Database, Value};
+use rusqlite::types::{FromSql, ValueRef};
+use rusqlite::{Connection, Params};
 
 /// A database file that is deleted when the test ends.
 pub struct TempDb(PathBuf);
@@ -22,12 +24,36 @@ impl TempDb {
         db
     }
 
+    /// Creates a database without tables that has this page size.
+    pub fn with_page_size(name: &str, page_size: usize) -> Self {
+        // SQLite forgets the page size if the connection closes before the first write.
+        let sql = format!("PRAGMA page_size = {page_size}; PRAGMA user_version = 1");
+        let db = Self::create(name, &sql);
+        assert_eq!(db.read().len(), page_size);
+        db
+    }
+
+    /// Creates a database that reserves space at the end of every page.
+    pub fn with_reserved_space(name: &str, page_size: u16, reserved: u8) -> Self {
+        let db = Self::with_page_size(name, page_size.into());
+        let mut file = db.read();
+        file[20] = reserved;
+        // The empty cell area of page 1 must start where the reserved space starts.
+        file[105..107].copy_from_slice(&(page_size - u16::from(reserved)).to_be_bytes());
+        db.write(&file);
+        db
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
 
     pub fn wal_path(&self) -> PathBuf {
         self.0.with_extension("db-wal")
+    }
+
+    pub fn journal_path(&self) -> PathBuf {
+        self.0.with_extension("db-journal")
     }
 
     pub fn connect(&self) -> Connection {
@@ -78,5 +104,74 @@ impl Rng {
     /// Returns a number from 0 to `limit - 1`.
     pub fn below(&mut self, limit: usize) -> usize {
         usize::try_from(self.next() % limit as u64).unwrap()
+    }
+}
+
+/// A rowid and the values of its row.
+pub type Row = (i64, Vec<Value>);
+
+/// Reads a table with liteRust.
+pub fn our_rows(db: &TempDb, table: &str) -> literust::Result<Vec<Row>> {
+    let db = Database::open(db.path())?;
+    let mut cursor = db.table(table)?;
+    let mut rows = Vec::new();
+    cursor.first()?;
+    while let (Some(rowid), Some(record)) = (cursor.rowid(), cursor.record()?) {
+        rows.push((rowid, record::decode(&record)?));
+        cursor.advance()?;
+    }
+    Ok(rows)
+}
+
+/// Reads rows with SQLite. The first column of the query must be the rowid.
+pub fn sqlite_rows(conn: &Connection, sql: &str, params: impl Params) -> Vec<Row> {
+    let mut statement = conn.prepare(sql).unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map(params, |row| {
+            let values = (1..columns).map(|i| Ok(from_sqlite(row.get_ref(i)?)));
+            Ok((row.get(0)?, values.collect::<rusqlite::Result<_>>()?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+pub fn to_sqlite(value: &Value) -> ValueRef<'_> {
+    match value {
+        Value::Null => ValueRef::Null,
+        Value::Integer(n) => ValueRef::Integer(*n),
+        Value::Real(x) => ValueRef::Real(*x),
+        Value::Text(text) => ValueRef::Text(text.as_bytes()),
+        Value::Blob(bytes) => ValueRef::Blob(bytes),
+    }
+}
+
+fn from_sqlite(value: ValueRef<'_>) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(n) => Value::Integer(n),
+        ValueRef::Real(x) => Value::Real(x),
+        ValueRef::Text(text) => Value::Text(str::from_utf8(text).unwrap().to_owned()),
+        ValueRef::Blob(bytes) => Value::Blob(bytes.to_vec()),
+    }
+}
+
+pub fn random_value(rng: &mut Rng) -> Value {
+    let len = rng.below(70);
+    match rng.below(5) {
+        0 => Value::Null,
+        // The shift gives small and large integers the same chance.
+        1 => Value::Integer(rng.next().cast_signed() >> rng.below(64)),
+        2 => match f64::from_bits(rng.next()) {
+            x if x.is_nan() => Value::Real(0.5),
+            x => Value::Real(x),
+        },
+        3 => Value::Text(
+            (0..len)
+                .map(|_| ['a', 'é', '日', '🦀'][rng.below(4)])
+                .collect(),
+        ),
+        _ => Value::Blob((0..len).map(|_| rng.next().to_le_bytes()[0]).collect()),
     }
 }
