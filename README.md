@@ -2,7 +2,7 @@
 
 liteRust is a small SQL database written in Rust to learn how SQLite and [Turso](https://github.com/tursodatabase/turso) work. It uses the real SQLite file format, so real SQLite can check every result.
 
-It is a learning project. Do not store important data in it.
+It is a learning project. Do not store important data in it, and do not change your own databases with it. Until step 8, a crash during a change can damage the file.
 
 ## Start here
 
@@ -26,7 +26,7 @@ cargo run -- parse "SELECT 1 + 2 * 3"
 cargo test
 ```
 
-- With only a file name, liteRust starts a shell for `SELECT` queries. `.help` lists its commands, and `EXPLAIN` shows the program of a query.
+- With only a file name, liteRust starts a shell for SQL, such as `SELECT`, `INSERT`, and `CREATE TABLE`. `.help` lists its commands, and `EXPLAIN` shows the program of a statement.
 - `create` makes a new, empty database. It never overwrites a file.
 - `info` shows the header of a SQLite database.
 - `tables` lists the tables, with the size of their trees.
@@ -46,8 +46,8 @@ cargo test
 | 4 | [Write a B-tree](docs/lessons/04-write-a-b-tree.md) | Done |
 | 5 | [Parse SQL](docs/lessons/05-parse-sql.md) | Done |
 | 6 | [The bytecode machine](docs/lessons/06-the-bytecode-machine.md) | Done |
-| 7 | Change data with SQL | Next |
-| 8 | Transactions and recovery | |
+| 7 | [Change data with SQL](docs/lessons/07-change-data-with-sql.md) | Done |
+| 8 | Transactions and recovery | Next |
 | 9 | Indexes and the planner | |
 | 10 | Sort, group, and join | |
 | 11 | Async I/O and simulation | |

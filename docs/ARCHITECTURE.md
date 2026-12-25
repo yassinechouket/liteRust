@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 6 are finished. All modules except `wal` exist today. SQL can read one table, but it cannot change data yet. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 7 are finished. All modules except `wal` exist today. SQL can read and change one table at a time. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
 
 ## Layers
 
@@ -44,7 +44,7 @@ Each layer calls only the layer below it.
      format    varint, record, header, page and cell layout  step 1, 2
                (used by btree, pager, and wal)
      schema    the list of tables, read from sqlite_schema   step 2
-     database  opens a file and finds a table by its name    step 2
+     database  opens a file, runs queries and changes        steps 2, 6, 7
 ```
 
 ## What each boundary hides
@@ -61,9 +61,9 @@ A layer is useful when the layer above it can forget something.
 
 The SQL layer has four parts. `sql::lexer` splits the text into tokens. `sql::parser` reads statements, and `sql::expression` reads expressions. `sql::print` writes a tree as SQL again. Several spellings give the same tree, so `compile` has fewer cases. The parser does not know which tables exist.
 
-The compiler has three parts. `compile::table` reads the columns of a table from its `CREATE TABLE` text. `compile::expression` writes the code for values and conditions. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
+The compiler has five parts. `compile::table` reads the columns and the rules of a table from its `CREATE TABLE` text. `compile::expression` writes the code for values and conditions. `compile::change` writes the code for `INSERT`, `UPDATE`, and `DELETE`, and `compile::create` the code for `CREATE TABLE`. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
 
-The machine is `vdbe::Rows`, an iterator. It stops at each `ResultRow` and goes on when the caller asks for the next row. `vdbe::insn` lists the instructions. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
+The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. The machine stops at each `ResultRow` and goes on when the caller asks for the next row. For a change, `vdbe::execute` runs the program to its end, and then commits or rolls back. The machine borrows the pager only while it runs. `vdbe::insn` lists the instructions. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
 
 The B-tree has two parts of its own. `btree::write` changes rows, and `btree::balance` splits and merges pages. After an error, they call `Pager::rollback`, so a half-finished split is never committed.
 
@@ -121,6 +121,18 @@ enum Insn {
 6. `vdbe` compares `age` with 50 and emits a row when the test passes. `Next` continues the loop.
 
 [Lesson 0](lessons/00-big-picture.md) shows the real bytecode and the real bytes for this query.
+
+## Path of one change
+
+`UPDATE users SET age = age + 1 WHERE age > 50` goes down through the same layers:
+
+1. `compile` also reads the rules of the table, such as `NOT NULL`, and emits code that checks them.
+2. `vdbe` runs the first loop, which collects the rowids of the right rows in a list.
+3. `vdbe` runs the second loop. For each rowid, it calculates the new row, checks the rules, and gives the record to `btree`.
+4. `btree` changes pages in the cache of the `pager`. The file stays as it was.
+5. At the end, `pager` writes the changed pages into the file. After an error, it forgets them.
+
+[Lesson 7](lessons/07-change-data-with-sql.md) explains why there are two loops.
 
 ## Map to the Turso source
 
