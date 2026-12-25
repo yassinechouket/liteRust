@@ -1,0 +1,634 @@
+//! Code for expressions.
+//!
+//! There are two ways to compile an expression. [`Compiler::value`] stores the result in a
+//! register. [`Compiler::jump_if`] stores nothing and jumps, which is shorter for conditions.
+
+use super::Compiler;
+use super::builder::Label;
+use crate::sql::ast::{Arguments, BinaryOp, Expr, LikeOp, UnaryOp};
+use crate::value::{Affinity, Collation};
+use crate::vdbe::{Arithmetic, CompareOp, Comparison, Function, Insn, PatternKind, Reg};
+use crate::{Error, Result, Value};
+
+/// Functions that make one value from many rows.
+const AGGREGATES: [&str; 6] = ["avg", "count", "group_concat", "string_agg", "sum", "total"];
+
+/// What a name in a query means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColumnRef {
+    Rowid,
+    /// The number of the column in the table.
+    Stored(usize),
+}
+
+/// An operator between two operands, sorted by the code that it needs.
+enum Operator {
+    Arithmetic(Arithmetic),
+    Compare(CompareOp),
+    And,
+    Or,
+}
+
+impl From<BinaryOp> for Operator {
+    fn from(op: BinaryOp) -> Self {
+        match op {
+            BinaryOp::Or => Self::Or,
+            BinaryOp::And => Self::And,
+            BinaryOp::Equal => Self::Compare(CompareOp::Equal),
+            BinaryOp::NotEqual => Self::Compare(CompareOp::NotEqual),
+            BinaryOp::Is => Self::Compare(CompareOp::Is),
+            BinaryOp::IsNot => Self::Compare(CompareOp::IsNot),
+            BinaryOp::Less => Self::Compare(CompareOp::Less),
+            BinaryOp::LessOrEqual => Self::Compare(CompareOp::LessOrEqual),
+            BinaryOp::Greater => Self::Compare(CompareOp::Greater),
+            BinaryOp::GreaterOrEqual => Self::Compare(CompareOp::GreaterOrEqual),
+            BinaryOp::BitAnd => Self::Arithmetic(Arithmetic::BitAnd),
+            BinaryOp::BitOr => Self::Arithmetic(Arithmetic::BitOr),
+            BinaryOp::ShiftLeft => Self::Arithmetic(Arithmetic::ShiftLeft),
+            BinaryOp::ShiftRight => Self::Arithmetic(Arithmetic::ShiftRight),
+            BinaryOp::Add => Self::Arithmetic(Arithmetic::Add),
+            BinaryOp::Subtract => Self::Arithmetic(Arithmetic::Subtract),
+            BinaryOp::Multiply => Self::Arithmetic(Arithmetic::Multiply),
+            BinaryOp::Divide => Self::Arithmetic(Arithmetic::Divide),
+            BinaryOp::Remainder => Self::Arithmetic(Arithmetic::Remainder),
+            BinaryOp::Concat => Self::Arithmetic(Arithmetic::Concat),
+        }
+    }
+}
+
+/// Jumps.
+impl Compiler<'_> {
+    /// Jumps if the condition is equal to `truth`. If it is NULL, `or_null` decides.
+    pub(super) fn jump_if(
+        &mut self,
+        condition: &Expr,
+        truth: bool,
+        or_null: bool,
+        target: Label,
+    ) -> Result<()> {
+        match condition {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => self.jump_if(operand, !truth, or_null, target),
+            Expr::Binary { op, left, right } => match Operator::from(*op) {
+                Operator::And => self.jump_if_both(left, right, true, (truth, or_null), target),
+                Operator::Or => self.jump_if_both(left, right, false, (truth, or_null), target),
+                Operator::Compare(op) if truth_operand(op, right).is_none() => {
+                    let op = if truth { op } else { op.negate() };
+                    let comparison = self.comparison(op, left, right)?;
+                    self.code.emit(Insn::JumpIfCompare {
+                        comparison,
+                        or_null,
+                        target: target.address(),
+                    });
+                    Ok(())
+                }
+                _ => self.jump_if_value(condition, truth, or_null, target),
+            },
+            _ => self.jump_if_value(condition, truth, or_null, target),
+        }
+    }
+
+    /// Calculates the value first and then tests it.
+    fn jump_if_value(
+        &mut self,
+        condition: &Expr,
+        truth: bool,
+        or_null: bool,
+        target: Label,
+    ) -> Result<()> {
+        let reg = self.value(condition)?;
+        self.code.emit(Insn::JumpIf {
+            reg,
+            truth,
+            or_null,
+            target: target.address(),
+        });
+        Ok(())
+    }
+
+    /// Jumps for `AND` if `is_and` is true, and for `OR` if not.
+    ///
+    /// Both have a value that decides alone: one false is enough for `AND`, and one true is
+    /// enough for `OR`. If we wait for this value, each side can jump. If we wait for the
+    /// other value, the left side can only skip the right side.
+    fn jump_if_both(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        is_and: bool,
+        (truth, or_null): (bool, bool),
+        target: Label,
+    ) -> Result<()> {
+        let decides = !is_and;
+        if truth == decides {
+            self.jump_if(left, truth, or_null, target)?;
+            return self.jump_if(right, truth, or_null, target);
+        }
+        let skip = self.code.label();
+        self.jump_if(left, decides, !or_null, skip)?;
+        self.jump_if(right, truth, or_null, target)?;
+        self.code.place(skip);
+        Ok(())
+    }
+}
+
+/// Values.
+impl Compiler<'_> {
+    /// Calculates the value into a new register.
+    pub(super) fn value(&mut self, expr: &Expr) -> Result<Reg> {
+        let dest = self.code.register();
+        self.value_into(expr, dest)?;
+        Ok(dest)
+    }
+
+    /// Calculates the value into the register `dest`.
+    pub(super) fn value_into(&mut self, expr: &Expr, dest: Reg) -> Result<()> {
+        match expr {
+            Expr::Literal(value) => self.code.load(value.clone(), dest),
+            Expr::Boolean(truth) => self.code.load(i64::from(*truth), dest),
+            Expr::Column { table, name } => {
+                let column = self.resolve(table.as_deref(), name)?;
+                self.column_into(column, dest);
+            }
+            Expr::Unary { op, operand } => self.unary_into(*op, operand, dest)?,
+            Expr::Binary { op, left, right } => self.binary_into(*op, left, right, dest)?,
+            Expr::Like {
+                op,
+                value,
+                pattern,
+                escape,
+            } => self.like_into(*op, value, pattern, escape.as_deref(), dest)?,
+            Expr::Between { value, low, high } => self.between_into(value, low, high, dest)?,
+            Expr::In { value, list } => self.in_into(value, list, dest)?,
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => self.case_into(operand.as_deref(), branches, otherwise.as_deref(), dest)?,
+            Expr::Cast { value, type_name } => {
+                self.value_into(value, dest)?;
+                let affinity = Affinity::of_type(type_name);
+                self.code.emit(Insn::Cast {
+                    reg: dest,
+                    affinity,
+                });
+            }
+            // This only matters for a comparison, which looks for it.
+            Expr::Collate { value, .. } => self.value_into(value, dest)?,
+            Expr::Call { name, args } => self.call_into(name, args, dest)?,
+        }
+        Ok(())
+    }
+
+    /// Reads a column of the current row.
+    pub(super) fn column_into(&mut self, column: ColumnRef, dest: Reg) {
+        const CURSOR: usize = 0;
+        let ColumnRef::Stored(column) = column else {
+            return self.code.emit(Insn::Rowid {
+                cursor: CURSOR,
+                dest,
+            });
+        };
+        let table = self.table.as_ref().expect("the name was found in a table");
+        let affinity = table.columns[column].affinity;
+        let default = table.columns[column].default.clone();
+        self.code.emit(Insn::Column {
+            cursor: CURSOR,
+            column,
+            default,
+            dest,
+        });
+        if affinity == Affinity::Real {
+            self.code.emit(Insn::RealAffinity { reg: dest });
+        }
+    }
+
+    fn unary_into(&mut self, op: UnaryOp, operand: &Expr, dest: Reg) -> Result<()> {
+        match op {
+            UnaryOp::Plus => return self.value_into(operand, dest),
+            UnaryOp::Negate => {
+                // -x is the same as 0 - x, so the machine needs no instruction for it.
+                let left = self.code.register();
+                self.code.load(0, left);
+                let right = self.value(operand)?;
+                self.code.emit(Insn::Arithmetic {
+                    op: Arithmetic::Subtract,
+                    left,
+                    right,
+                    dest,
+                });
+            }
+            UnaryOp::BitNot => {
+                let from = self.value(operand)?;
+                self.code.emit(Insn::BitNot { from, dest });
+            }
+            UnaryOp::Not => {
+                let from = self.value(operand)?;
+                self.code.emit(Insn::Not { from, dest });
+            }
+        }
+        Ok(())
+    }
+
+    fn binary_into(&mut self, op: BinaryOp, left: &Expr, right: &Expr, dest: Reg) -> Result<()> {
+        match Operator::from(op) {
+            Operator::Arithmetic(op) => {
+                let left = self.value(left)?;
+                let right = self.value(right)?;
+                self.code.emit(Insn::Arithmetic {
+                    op,
+                    left,
+                    right,
+                    dest,
+                });
+            }
+            Operator::Compare(op) => {
+                if let Some(truth) = truth_operand(op, right) {
+                    let from = self.value(left)?;
+                    self.code.emit(Insn::IsTruth { from, truth, dest });
+                    if op == CompareOp::IsNot {
+                        self.code.emit(Insn::Not { from: dest, dest });
+                    }
+                } else {
+                    let comparison = self.comparison(op, left, right)?;
+                    self.code.emit(Insn::Compare { comparison, dest });
+                }
+            }
+            Operator::And | Operator::Or => {
+                let is_and = matches!(op, BinaryOp::And);
+                let end = self.code.label();
+                let left = self.value(left)?;
+                // Skip the right side if the left side decides alone.
+                self.code.load(i64::from(!is_and), dest);
+                self.code.emit(Insn::JumpIf {
+                    reg: left,
+                    truth: !is_and,
+                    or_null: false,
+                    target: end.address(),
+                });
+                let right = self.value(right)?;
+                self.code.emit(if is_and {
+                    Insn::And { left, right, dest }
+                } else {
+                    Insn::Or { left, right, dest }
+                });
+                self.code.place(end);
+            }
+        }
+        Ok(())
+    }
+
+    fn like_into(
+        &mut self,
+        op: LikeOp,
+        value: &Expr,
+        pattern: &Expr,
+        escape: Option<&Expr>,
+        dest: Reg,
+    ) -> Result<()> {
+        let kind = match op {
+            LikeOp::Like => PatternKind::Like,
+            LikeOp::Glob => PatternKind::Glob,
+        };
+        let value = self.value(value)?;
+        let pattern = self.value(pattern)?;
+        let escape = escape.map(|escape| self.value(escape)).transpose()?;
+        self.code.emit(Insn::Like {
+            kind,
+            value,
+            pattern,
+            escape,
+            dest,
+        });
+        Ok(())
+    }
+
+    /// `value >= low AND value <= high`, but `value` is calculated only once.
+    fn between_into(&mut self, value: &Expr, low: &Expr, high: &Expr, dest: Reg) -> Result<()> {
+        let value_reg = self.value(value)?;
+        let mut sides = [0; 2];
+        let ops = [CompareOp::GreaterOrEqual, CompareOp::LessOrEqual];
+        for ((side, limit), op) in sides.iter_mut().zip([low, high]).zip(ops) {
+            let right = self.value(limit)?;
+            let comparison = self.comparison_of(op, (value, value_reg), (limit, right))?;
+            *side = self.code.register();
+            self.code.emit(Insn::Compare {
+                comparison,
+                dest: *side,
+            });
+        }
+        let [left, right] = sides;
+        self.code.emit(Insn::And { left, right, dest });
+        Ok(())
+    }
+
+    /// `value = a OR value = b OR ...`, which also gives the right answer for NULL.
+    ///
+    /// Only the affinity and the collation of `value` count, and not those of the list.
+    fn in_into(&mut self, value: &Expr, list: &[Expr], dest: Reg) -> Result<()> {
+        let left = self.value(value)?;
+        let affinity = self.affinity(value)?.unwrap_or(Affinity::Blob);
+        let collation = self.collation(value)?.unwrap_or(Collation::Binary);
+        let end = self.code.label();
+        self.code.load(0, dest);
+        for entry in list {
+            let right = self.value(entry)?;
+            let is_equal = self.code.register();
+            let comparison = Comparison {
+                op: CompareOp::Equal,
+                left,
+                right,
+                affinity,
+                collation,
+            };
+            self.code.emit(Insn::Compare {
+                comparison,
+                dest: is_equal,
+            });
+            self.code.emit(Insn::Or {
+                left: dest,
+                right: is_equal,
+                dest,
+            });
+            self.code.emit(Insn::JumpIf {
+                reg: dest,
+                truth: true,
+                or_null: false,
+                target: end.address(),
+            });
+        }
+        self.code.place(end);
+        Ok(())
+    }
+
+    fn case_into(
+        &mut self,
+        operand: Option<&Expr>,
+        branches: &[(Expr, Expr)],
+        otherwise: Option<&Expr>,
+        dest: Reg,
+    ) -> Result<()> {
+        let operand = match operand {
+            Some(operand) => Some((operand, self.value(operand)?)),
+            None => None,
+        };
+        let end = self.code.label();
+        for (when, then) in branches {
+            let next = self.code.label();
+            match operand {
+                None => self.jump_if(when, false, true, next)?,
+                Some(operand) => {
+                    let right = self.value(when)?;
+                    let comparison =
+                        self.comparison_of(CompareOp::NotEqual, operand, (when, right))?;
+                    self.code.emit(Insn::JumpIfCompare {
+                        comparison,
+                        or_null: true,
+                        target: next.address(),
+                    });
+                }
+            }
+            self.value_into(then, dest)?;
+            self.code.emit(Insn::Goto {
+                target: end.address(),
+            });
+            self.code.place(next);
+        }
+        match otherwise {
+            Some(otherwise) => self.value_into(otherwise, dest)?,
+            None => self.code.load(Value::Null, dest),
+        }
+        self.code.place(end);
+        Ok(())
+    }
+
+    fn call_into(&mut self, name: &str, args: &Arguments, dest: Reg) -> Result<()> {
+        let lower_name = name.to_ascii_lowercase();
+        let lower_name = lower_name.as_str();
+        let args = match args {
+            Arguments::List { values, .. } => values.as_slice(),
+            Arguments::Star => &[],
+        };
+        // `max(a)` looks at many rows, and `max(a, b)` only at one.
+        let is_aggregate = AGGREGATES.contains(&lower_name)
+            || (args.len() == 1 && matches!(lower_name, "max" | "min"));
+        if is_aggregate {
+            return Err(Error::Unsupported("aggregate functions, such as count()"));
+        }
+        let wrong_count = || {
+            let message = format!("wrong number of arguments to function {name}()");
+            Err(Error::Invalid(message))
+        };
+        match lower_name {
+            "coalesce" | "if" | "iif" if args.len() < 2 => wrong_count(),
+            "ifnull" if args.len() != 2 => wrong_count(),
+            "coalesce" | "ifnull" => self.first_not_null_into(args, dest),
+            "if" | "iif" => {
+                // `iif(a, b, c)` is `CASE WHEN a THEN b ELSE c END`.
+                let (pairs, rest) = args.as_chunks::<2>();
+                let branches: Vec<_> = pairs
+                    .iter()
+                    .map(|[when, then]| (when.clone(), then.clone()))
+                    .collect();
+                self.case_into(None, &branches, rest.first(), dest)
+            }
+            _ => {
+                let function = Function::find(lower_name)
+                    .ok_or_else(|| Error::NoSuchFunction(name.to_owned()))?;
+                if !function.arg_count.contains(&args.len()) {
+                    return wrong_count();
+                }
+                let start = self.code.registers(args.len());
+                let mut collation = None;
+                for (i, arg) in args.iter().enumerate() {
+                    self.value_into(arg, start + i)?;
+                    if collation.is_none() {
+                        collation = self.collation(arg)?;
+                    }
+                }
+                self.code.emit(Insn::Call {
+                    function,
+                    collation: collation.unwrap_or(Collation::Binary),
+                    start,
+                    count: args.len(),
+                    dest,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn first_not_null_into(&mut self, args: &[Expr], dest: Reg) -> Result<()> {
+        let end = self.code.label();
+        for (i, arg) in args.iter().enumerate() {
+            self.value_into(arg, dest)?;
+            if i + 1 < args.len() {
+                self.code.emit(Insn::JumpIfNotNull {
+                    reg: dest,
+                    target: end.address(),
+                });
+            }
+        }
+        self.code.place(end);
+        Ok(())
+    }
+}
+
+/// How to compare.
+impl Compiler<'_> {
+    fn comparison(&mut self, op: CompareOp, left: &Expr, right: &Expr) -> Result<Comparison> {
+        let left = (left, self.value(left)?);
+        let right = (right, self.value(right)?);
+        self.comparison_of(op, left, right)
+    }
+
+    /// Chooses the affinity and the collation for two values that are already in registers.
+    fn comparison_of(
+        &self,
+        op: CompareOp,
+        (left, left_reg): (&Expr, Reg),
+        (right, right_reg): (&Expr, Reg),
+    ) -> Result<Comparison> {
+        let affinity = match (self.affinity(left)?, self.affinity(right)?) {
+            (Some(left), Some(right)) if left.is_numeric() || right.is_numeric() => {
+                Affinity::Numeric
+            }
+            (Some(_), Some(_)) | (None, None) => Affinity::Blob,
+            (Some(affinity), None) | (None, Some(affinity)) => affinity,
+        };
+        // `COLLATE` in the query is stronger than the collation of a column.
+        let collation = if !has_collate(left) && has_collate(right) {
+            self.collation(right)?
+        } else {
+            match self.collation(left)? {
+                None => self.collation(right)?,
+                found => found,
+            }
+        };
+        Ok(Comparison {
+            op,
+            left: left_reg,
+            right: right_reg,
+            affinity,
+            collation: collation.unwrap_or(Collation::Binary),
+        })
+    }
+
+    /// Returns the affinity of an expression. Only columns and casts have one.
+    fn affinity(&self, expr: &Expr) -> Result<Option<Affinity>> {
+        Ok(match expr {
+            Expr::Column { table, name } => {
+                Some(match (self.resolve(table.as_deref(), name)?, &self.table) {
+                    (ColumnRef::Stored(column), Some(table)) => table.columns[column].affinity,
+                    _ => Affinity::Integer,
+                })
+            }
+            Expr::Cast { type_name, .. } => Some(Affinity::of_type(type_name)),
+            Expr::Collate { value, .. } => self.affinity(value)?,
+            _ => None,
+        })
+    }
+
+    /// Returns the rule for comparing this value as a text, if it has one.
+    fn collation(&self, expr: &Expr) -> Result<Option<Collation>> {
+        match expr {
+            Expr::Collate { collation, .. } => Collation::from_name(collation).map(Some),
+            Expr::Column { table, name } => {
+                Ok(match (self.resolve(table.as_deref(), name)?, &self.table) {
+                    (ColumnRef::Stored(column), Some(table)) => {
+                        Some(table.columns[column].collation)
+                    }
+                    _ => None,
+                })
+            }
+            Expr::Cast { value, .. }
+            | Expr::Unary {
+                op: UnaryOp::Plus,
+                operand: value,
+            } => self.collation(value),
+            // `COLLATE` also counts if it is somewhere inside.
+            _ => match children(expr).into_iter().find(|child| has_collate(child)) {
+                Some(child) => self.collation(child),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// Finds the column with this name.
+    pub(super) fn resolve(&self, table_name: Option<&str>, name: &str) -> Result<ColumnRef> {
+        let is_rowid = || {
+            let rowid_names = ["rowid", "_rowid_", "oid"];
+            rowid_names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        };
+        let is_right_table =
+            table_name.is_none_or(|table_name| table_name.eq_ignore_ascii_case(self.table_name));
+        let found = match &self.table {
+            Some(table) if is_right_table => match table.column(name) {
+                Some(column) if table.rowid_column == Some(column) => Some(ColumnRef::Rowid),
+                Some(column) => Some(ColumnRef::Stored(column)),
+                None => is_rowid().then_some(ColumnRef::Rowid),
+            },
+            _ => None,
+        };
+        found.ok_or_else(|| {
+            let table = table_name.map(|table| format!("{table}."));
+            Error::NoSuchColumn(format!("{}{name}", table.unwrap_or_default()))
+        })
+    }
+}
+
+/// Returns the truth value in `x IS TRUE`, which is not a normal comparison: 5 is not equal to
+/// 1, but `5 IS TRUE`.
+fn truth_operand(op: CompareOp, right: &Expr) -> Option<bool> {
+    match right {
+        Expr::Boolean(truth) if matches!(op, CompareOp::Is | CompareOp::IsNot) => Some(*truth),
+        Expr::Collate { value, .. } => truth_operand(op, value),
+        _ => None,
+    }
+}
+
+/// Returns true if `COLLATE` is anywhere in the expression.
+fn has_collate(expr: &Expr) -> bool {
+    matches!(expr, Expr::Collate { .. }) || children(expr).into_iter().any(has_collate)
+}
+
+/// Returns the expressions directly inside another one.
+fn children(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Literal(_) | Expr::Boolean(_) | Expr::Column { .. } => Vec::new(),
+        Expr::Unary { operand, .. } => vec![operand],
+        Expr::Binary { left, right, .. } => vec![left, right],
+        Expr::Like {
+            value,
+            pattern,
+            escape,
+            ..
+        } => {
+            // For SQLite, this is the call `like(pattern, value, escape)`.
+            let mut children: Vec<&Expr> = vec![pattern, value];
+            children.extend(escape.as_deref());
+            children
+        }
+        Expr::Between { value, low, high } => vec![value, low, high],
+        Expr::In { value, list } => [&**value].into_iter().chain(list).collect(),
+        Expr::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            let branches = branches.iter().flat_map(|(when, then)| [when, then]);
+            let operand = operand.as_deref().into_iter();
+            operand
+                .chain(branches)
+                .chain(otherwise.as_deref())
+                .collect()
+        }
+        Expr::Cast { value, .. } | Expr::Collate { value, .. } => vec![value],
+        Expr::Call { args, .. } => match args {
+            Arguments::Star => Vec::new(),
+            Arguments::List { values, .. } => values.iter().collect(),
+        },
+    }
+}

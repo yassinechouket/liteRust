@@ -1,6 +1,12 @@
 //! SQL values.
 
+mod compare;
+mod convert;
+
 use std::fmt;
+
+pub(crate) use compare::Collation;
+pub(crate) use convert::Affinity;
 
 /// One SQL value. SQLite has exactly these five storage classes.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +21,12 @@ pub enum Value {
     Text(String),
     /// Raw bytes.
     Blob(Vec<u8>),
+}
+
+impl From<i64> for Value {
+    fn from(n: i64) -> Self {
+        Self::Integer(n)
+    }
 }
 
 /// Writes the value as a SQL literal, such as `'it''s'` or `x'00ff'`.

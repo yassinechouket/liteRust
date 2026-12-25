@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -10,6 +10,20 @@ fn literust(args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+/// Starts the shell and gives it this input through a pipe.
+fn shell(path: &Path, input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_literust"))
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // If the program ends early, the assertions about its output say more than this error.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
 }
 
 fn info(path: &Path) -> Output {
@@ -270,6 +284,7 @@ fn wrong_arguments_show_the_usage() {
         &["info"],
         &["record"],
         &["fly", "x"],
+        &["--help"],
         &["dump", "a"],
         &["find", "a", "b"],
         &["info", "a", "b"],
@@ -319,4 +334,166 @@ fn the_deepest_expressions_fit_on_the_stack_of_the_program() {
         );
         assert_error(&literust(&["parse", &sql(1_000)]), "more than 100 levels");
     }
+}
+
+const PEOPLE: &str = "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, height REAL, photo);
+    INSERT INTO people VALUES (1, 'Ada', 1.5, NULL), (2, 'Zoë; x', 2, x'00ff'), (3, '', 1e20, 7);
+    CREATE INDEX by_name ON people(name);";
+
+#[test]
+fn the_shell_runs_every_statement() {
+    let db = TempDb::create("cli_shell", PEOPLE);
+    let output = shell(
+        db.path(),
+        "SELECT * FROM people;
+SELECT name -- a comment;
+    FROM people
+    WHERE name = 'Zoë; x'; SELECT 1;;
+.headers on
+SELECT id AS n, height FROM people LIMIT 1;
+.headers off
+
+  SELECT 'last'",
+    );
+    let expected = "\
+1|Ada|1.5|NULL
+2|Zoë; x|2.0|x'00ff'
+3||1.0e+20|7
+Zoë; x
+1
+n|height
+1|1.5
+last
+";
+    assert_eq!(stdout(&output), expected);
+    assert_eq!(stdout(&shell(db.path(), "")), "");
+    assert_eq!(stdout(&shell(db.path(), " \n;-- nothing\n")), "");
+
+    // A comment does not start a statement, so a command can follow it.
+    let input = "\u{feff}.headers off\nSELECT 1; -- one\n/* two\n.quit */\n.tables\nSELECT 2;";
+    assert_eq!(stdout(&shell(db.path(), input)), "1\npeople\n2\n");
+}
+
+#[test]
+fn the_shell_reads_long_input_only_once() {
+    let db = TempDb::create("cli_shell_long", PEOPLE);
+    // One statement with many semicolons that do not end it, and many statements on one line.
+    let list = "'a;b', -- c;\n".repeat(100_000);
+    let input = format!("SELECT 1 IN ({list} 1);\n{}", "SELECT 2;".repeat(2_000));
+    let output = shell(db.path(), &input);
+    assert_eq!(stdout(&output), format!("1\n{}", "2\n".repeat(2_000)));
+}
+
+#[test]
+fn the_shell_sees_the_changes_of_other_programs() {
+    let db = TempDb::create("cli_shell_changes", PEOPLE);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_literust"))
+        .arg(db.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut ask = |sql: &str| {
+        writeln!(input, "{sql}").unwrap();
+        lines.next().unwrap().unwrap()
+    };
+    assert_eq!(ask("SELECT name FROM people LIMIT 1;"), "Ada");
+    let conn = db.connect();
+    conn.execute_batch("UPDATE people SET name = 'Eva'; CREATE TABLE new AS SELECT 5 AS a;")
+        .unwrap();
+    assert_eq!(ask("SELECT name FROM people LIMIT 1;"), "Eva");
+    assert_eq!(ask("SELECT a FROM new;"), "5");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn the_shell_shows_programs_as_a_table() {
+    let db = TempDb::create("cli_explain", PEOPLE);
+    let output = shell(db.path(), "EXPLAIN SELECT name FROM people;");
+    let expected = "\
+addr  opcode         operands
+0     OpenRead       cursor 0 = table at page 2
+1     Rewind         cursor 0 to the first row, if empty goto 5
+2     Column         r0 = cursor 0 column 1
+3     ResultRow      r0
+4     Next           cursor 0 to the next row, if found goto 2
+5     Halt
+";
+    assert_eq!(stdout(&output), expected);
+}
+
+#[test]
+fn the_shell_goes_on_after_an_error() {
+    let db = TempDb::create("cli_shell_errors", PEOPLE);
+    let input = "SELECT 1;\nSELECT nope FROM people; SELECT\n  2 3;\n.nope\nSELECT 4;";
+    let output = shell(db.path(), input);
+    assert_eq!(str::from_utf8(&output.stdout), Ok("1\n4\n"));
+    let errors = "\
+error: no such column: nope
+error: syntax error: expected the end of the statement, but found 3
+    2 3;
+      ^
+error: unknown command .nope, write .help for a list
+error: 3 statements failed
+";
+    assert_eq!(str::from_utf8(&output.stderr), Ok(errors));
+    assert_eq!(output.status.code(), Some(1));
+
+    // The rows before an error are still there.
+    let input = "SELECT abs(-9223372036854775807 + 1 - id) FROM people;";
+    let output = shell(db.path(), input);
+    let rows = "9223372036854775807\n";
+    assert_eq!(str::from_utf8(&output.stdout), Ok(rows));
+    let errors = "error: integer overflow\nerror: 1 statement failed\n";
+    assert_eq!(str::from_utf8(&output.stderr), Ok(errors));
+}
+
+#[test]
+fn the_shell_has_commands_of_its_own() {
+    let db = TempDb::create("cli_shell_commands", PEOPLE);
+    let output = shell(db.path(), ".tables\n.schema\n.quit\nSELECT 1;");
+    let text = stdout(&output);
+    assert!(
+        text.starts_with("people\nCREATE TABLE people(id INTEGER"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("CREATE INDEX by_name ON people(name);\n"),
+        "{text}"
+    );
+    let output = shell(db.path(), ".help\n");
+    assert!(stdout(&output).contains(".headers on|off"));
+
+    let missing = db.path().with_extension("missing");
+    assert!(!shell(&missing, "SELECT 1;").status.success());
+    assert!(!missing.exists());
+}
+
+/// The compiler and the machine must fit on the stack too, and not only the parser.
+#[test]
+fn the_deepest_queries_fit_on_the_stack_of_the_program() {
+    let db = TempDb::create("cli_shell_stack", PEOPLE);
+    let shapes = [
+        ("NOT ", "", 98),
+        ("abs(", ")", 98),
+        ("CASE WHEN 1 THEN ", " ELSE 2 END", 98),
+        ("CASE ", " WHEN 1 THEN 1 END", 98),
+        ("iif(", ", 1, 2)", 98),
+        ("coalesce(NULL, ", ")", 98),
+        ("CAST(", " AS TEXT)", 98),
+        ("1 IN (2, ", ")", 98),
+        ("1 = (", ")", 49),
+        ("1 AND (", ")", 49),
+        ("1 LIKE (", ")", 49),
+        ("1 BETWEEN 1 AND (", ")", 49),
+    ];
+    let queries = shapes.map(|(start, end, levels)| {
+        let expr = format!("{}id{}", start.repeat(levels), end.repeat(levels));
+        format!("SELECT {expr} IS NULL FROM people WHERE {expr} OR 1 LIMIT 1;\n")
+    });
+    let output = shell(db.path(), &queries.concat());
+    assert_eq!(stdout(&output).lines().count(), shapes.len());
 }

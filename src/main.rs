@@ -1,11 +1,13 @@
 //! The `literust` command line program.
 
+mod shell;
+
 use std::env;
 use std::error::Error as StdError;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs;
-use std::io::{self, BufWriter, ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -17,8 +19,11 @@ use literust::pager::{Pager, SideFile};
 use literust::schema::{ObjectKind, SCHEMA_TABLE};
 use literust::{Database, Error, sql};
 
+use shell::Input;
+
 const USAGE: &str = "\
 Usage:
+  literust <file.db>                       Run SQL queries, one after the other
   literust info <file.db>                  Show the database header and the header of page 1
   literust tables <file.db>                List the tables with the size of their trees
   literust dump <file.db> <table>          Print the stored values of every row
@@ -27,6 +32,11 @@ Usage:
   literust record <hex bytes>              Decode one record, such as: 04 00 17 01 67 72 61 63 65 55
   literust parse <sql>                     Show SQL with parentheses around every operator
 ";
+
+/// The commands. A file with one of these names needs a path, such as `./info`.
+const COMMANDS: [&str; 7] = [
+    "info", "tables", "dump", "find", "create", "record", "parse",
+];
 
 type CliResult = Result<(), Box<dyn StdError>>;
 
@@ -44,6 +54,10 @@ fn main() -> ExitCode {
         (Some("create"), [path]) => create(&mut out, Path::new(path)),
         (Some("record"), hex) if !hex.is_empty() => decode_record(&mut out, hex),
         (Some("parse"), [text]) => parse(&mut out, text),
+        // An option such as `--help` is not a file either.
+        (Some(path), []) if !COMMANDS.contains(&path) && !path.starts_with('-') => {
+            shell(&mut out, Path::new(path))
+        }
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -272,28 +286,40 @@ fn line(out: &mut impl Write, name: &str, value: impl Display) -> io::Result<()>
 
 fn parse(out: &mut impl Write, text: &OsStr) -> CliResult {
     let text = text.to_str().ok_or("the SQL is not UTF-8")?;
-    match sql::parse(text) {
-        Ok(statements) => {
-            for statement in statements {
-                writeln!(out, "{statement};")?;
-            }
-            Ok(())
-        }
-        Err(err @ Error::Syntax { position, .. }) => {
-            // Show the line with a mark under the wrong part.
-            let start = text[..position]
-                .rfind('\n')
-                .map_or(0, |newline| newline + 1);
-            let line = text[start..].lines().next().unwrap_or_default();
-            // A tab has no fixed width, so it must stay a tab.
-            let space: String = text[start..position]
-                .chars()
-                .map(|c| if c == '\t' { '\t' } else { ' ' })
-                .collect();
-            Err(format!("{err}\n  {line}\n  {space}^").into())
-        }
-        Err(err) => Err(err.into()),
+    for statement in sql::parse(text).map_err(|error| with_marked_line(text, error))? {
+        writeln!(out, "{statement};")?;
     }
+    Ok(())
+}
+
+/// Adds the wrong line to a syntax error, with a mark under the wrong part.
+fn with_marked_line(text: &str, error: Error) -> Box<dyn StdError> {
+    let Error::Syntax { position, .. } = error else {
+        return error.into();
+    };
+    let start = text[..position]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let line = text[start..].lines().next().unwrap_or_default();
+    // A tab has no fixed width, so it must stay a tab.
+    let space: String = text[start..position]
+        .chars()
+        .map(|c| if c == '\t' { '\t' } else { ' ' })
+        .collect();
+    format!("{error}\n  {line}\n  {space}^").into()
+}
+
+/// Starts the shell.
+fn shell(out: &mut impl Write, path: &Path) -> CliResult {
+    // The shell opens the file for each statement. A wrong file should fail before that.
+    Database::open(path)?;
+    let stdin = io::stdin();
+    let input = if stdin.is_terminal() {
+        Input::Terminal
+    } else {
+        Input::Pipe
+    };
+    shell::run(path, stdin.lock(), out, input)
 }
 
 fn decode_record(out: &mut impl Write, hex: &[&OsStr]) -> CliResult {

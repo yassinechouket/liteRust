@@ -3,14 +3,21 @@
 use std::path::Path;
 
 use crate::btree::TableCursor;
+use crate::compile::compile;
 use crate::format::header::TextEncoding;
 use crate::format::page::{PageHeader, PageNo};
 use crate::format::record;
 use crate::pager::{Pager, SideFile};
 use crate::schema::{OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, SchemaObject};
+use crate::sql;
+use crate::sql::ast::Statement;
+use crate::vdbe::Rows;
 use crate::{Error, Result};
 
 /// An open database.
+///
+/// It shows the file as it was when you opened it. If another program changes the file, open it
+/// again. Step 8 adds locks, which also protect a query that is still running.
 ///
 /// Only one thread can use it, so this does not compile:
 ///
@@ -44,6 +51,41 @@ impl Database {
                 "the -journal file shows an unfinished transaction, which we cannot undo yet",
             )),
         }
+    }
+
+    /// Starts a query. The rows come one at a time, while the program runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Syntax`] if the text is not SQL, and the errors of [`run`](Self::run).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// let db = literust::Database::open("people.db")?;
+    /// for row in db.query("SELECT name FROM users WHERE age > 50")? {
+    ///     println!("{}", row?[0]);
+    /// }
+    /// # Ok::<(), literust::Error>(())
+    /// ```
+    pub fn query(&self, sql: &str) -> Result<Rows<'_>> {
+        match sql::parse(sql)?.as_slice() {
+            [statement] => self.run(statement),
+            statements => Err(Error::Invalid(format!(
+                "expected one statement, but found {}",
+                statements.len()
+            ))),
+        }
+    }
+
+    /// Starts a statement that is already parsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if liteRust cannot run the statement yet, and other errors
+    /// if a table, a column, or a function does not exist.
+    pub fn run(&self, statement: &Statement) -> Result<Rows<'_>> {
+        Ok(Rows::new(&self.pager, compile(statement, &self.schema()?)?))
     }
 
     /// Reads the list of tables, indexes, views, and triggers.
