@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 5 are finished. The modules `format`, `btree`, `pager`, `io`, and `sql` exist today. No module runs SQL yet. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 6 are finished. All modules except `wal` exist today. SQL can read one table, but it cannot change data yet. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
 
 ## Layers
 
@@ -61,6 +61,10 @@ A layer is useful when the layer above it can forget something.
 
 The SQL layer has four parts. `sql::lexer` splits the text into tokens. `sql::parser` reads statements, and `sql::expression` reads expressions. `sql::print` writes a tree as SQL again. Several spellings give the same tree, so `compile` has fewer cases. The parser does not know which tables exist.
 
+The compiler has three parts. `compile::table` reads the columns of a table from its `CREATE TABLE` text. `compile::expression` writes the code for values and conditions. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
+
+The machine is `vdbe::Rows`, an iterator. It stops at each `ResultRow` and goes on when the caller asks for the next row. `vdbe::insn` lists the instructions. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
+
 The B-tree has two parts of its own. `btree::write` changes rows, and `btree::balance` splits and merges pages. After an error, they call `Pager::rollback`, so a half-finished split is never committed.
 
 The pager also has two parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages.
@@ -97,7 +101,7 @@ enum PageKind {
 enum Insn {
 	OpenRead { cursor: usize, root: PageNo },
 	Rewind { cursor: usize, if_empty: usize },
-	Column { cursor: usize, column: usize, dest: usize },
+	Column { cursor: usize, column: usize, default: Value, dest: usize },
 	ResultRow { start: usize, count: usize },
 	Next { cursor: usize, if_more: usize },
 	Halt,

@@ -15,6 +15,7 @@ It is a learning project. Do not store important data in it.
 You need Rust 1.89 or later. The tests also need a C compiler, because they build real SQLite.
 
 ```console
+cargo run -- file.db
 cargo run -- create file.db
 cargo run -- info file.db
 cargo run -- tables file.db
@@ -25,6 +26,7 @@ cargo run -- parse "SELECT 1 + 2 * 3"
 cargo test
 ```
 
+- With only a file name, liteRust starts a shell for `SELECT` queries. `.help` lists its commands, and `EXPLAIN` shows the program of a query.
 - `create` makes a new, empty database. It never overwrites a file.
 - `info` shows the header of a SQLite database.
 - `tables` lists the tables, with the size of their trees.
@@ -43,15 +45,15 @@ cargo test
 | 3 | [The pager](docs/lessons/03-the-pager.md) | Done |
 | 4 | [Write a B-tree](docs/lessons/04-write-a-b-tree.md) | Done |
 | 5 | [Parse SQL](docs/lessons/05-parse-sql.md) | Done |
-| 6 | The bytecode machine | Next |
-| 7 | Change data with SQL | |
+| 6 | [The bytecode machine](docs/lessons/06-the-bytecode-machine.md) | Done |
+| 7 | Change data with SQL | Next |
 | 8 | Transactions and recovery | |
 | 9 | Indexes and the planner | |
 | 10 | Sort, group, and join | |
 | 11 | Async I/O and simulation | |
 | 12 | Concurrent writers | |
 
-Each finished step has a git tag, such as `step-00`.
+Each step on `main` has a git tag, such as `step-00`.
 
 ## Credits
 
