@@ -7,5 +7,6 @@ mod header;
 mod page;
 mod pager;
 mod record;
+mod sql;
 mod support;
 mod write;
