@@ -11,7 +11,7 @@
 
 use crate::format::cell::{InteriorCell, LeafCell};
 use crate::format::page::{PageHeader, PageKind, PageNo};
-use crate::pager::Pager;
+use crate::pager::{Page, Pager};
 use crate::{Error, Result};
 
 /// The deepest tree that we follow, as in SQLite and Turso.
@@ -162,7 +162,7 @@ impl<'db> TableCursor<'db> {
 struct Node {
     number: PageNo,
     header: PageHeader,
-    bytes: Vec<u8>,
+    bytes: Page,
 }
 
 impl Node {

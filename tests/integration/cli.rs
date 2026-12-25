@@ -188,6 +188,42 @@ fn find_shows_the_pages_on_the_way() {
 }
 
 #[test]
+fn create_makes_an_empty_database() {
+    let db = TempDb::new("cli_create");
+    let path = db.path().to_str().unwrap();
+    assert_eq!(
+        stdout(&literust(&["create", path])),
+        "created a database with 1 page of 4096 bytes\n"
+    );
+    let expected = "\
+table          root page  levels       rows
+sqlite_schema          1       1          0
+";
+    assert_eq!(stdout(&literust(&["tables", path])), expected);
+
+    db.connect().execute_batch("CREATE TABLE t(a)").unwrap();
+    let before = db.read();
+    let again = literust(&["create", path]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(db.read(), before, "an existing file must stay as it is");
+}
+
+#[test]
+fn create_refuses_the_side_files_of_an_older_database() {
+    for suffix in ["wal", "journal"] {
+        let db = TempDb::new(&format!("cli_create_{suffix}"));
+        let side_file = match suffix {
+            "wal" => db.wal_path(),
+            _ => db.journal_path(),
+        };
+        fs::write(side_file, "data").unwrap();
+        let output = literust(&["create", db.path().to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!db.path().exists(), "no empty file may stay behind");
+    }
+}
+
+#[test]
 fn dump_stops_quietly_when_the_reader_is_gone() {
     let sql = "CREATE TABLE t(a);
         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000)

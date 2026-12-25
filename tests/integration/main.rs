@@ -5,5 +5,6 @@ mod cli;
 mod database;
 mod header;
 mod page;
+mod pager;
 mod record;
 mod support;

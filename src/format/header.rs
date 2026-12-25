@@ -13,11 +13,25 @@ const MIN_USABLE_SIZE: u32 = 480;
 
 const MAX_SCHEMA_FORMAT: u32 = 4;
 
+/// These three numbers could once change the B-tree rules. Now they must be the same.
+const PAYLOAD_FRACTIONS: [u8; 3] = [64, 32, 32];
+
+/// The version of SQLite whose format we write. The tests compare with this version.
+pub const SQLITE_VERSION: u32 = 3_055_000;
+
 /// The size of every page in the file: a power of two from 512 to 65,536.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageSize(u32);
 
 impl PageSize {
+    /// 4,096 bytes, which SQLite also uses for a new database.
+    pub const DEFAULT: Self = Self(4096);
+
+    /// Returns `None` if a database cannot have pages of this size.
+    pub fn new(bytes: u32) -> Option<Self> {
+        ((512..=65_536).contains(&bytes) && bytes.is_power_of_two()).then_some(Self(bytes))
+    }
+
     fn from_header(raw: u16) -> Option<Self> {
         match raw {
             1 => Some(Self(65_536)), // 65,536 does not fit in 2 bytes
@@ -26,9 +40,18 @@ impl PageSize {
         }
     }
 
+    fn to_header(self) -> u16 {
+        u16::try_from(self.0).unwrap_or(1)
+    }
+
     /// Returns the size in bytes.
     pub fn get(self) -> u32 {
         self.0
+    }
+
+    /// Returns where a page starts in the file.
+    pub fn offset_of(self, page: PageNo) -> u64 {
+        u64::from(page.get() - 1) * u64::from(self.0)
     }
 }
 
@@ -99,6 +122,62 @@ pub struct DatabaseHeader {
 }
 
 impl DatabaseHeader {
+    /// Returns the header of a new database with one page and no tables.
+    pub fn new(page_size: PageSize) -> Self {
+        Self {
+            page_size,
+            journal_mode: JournalMode::Rollback,
+            read_only: false,
+            reserved_space: 0,
+            change_counter: 0,
+            page_count: Some(1),
+            first_freelist_page: None,
+            freelist_count: 0,
+            schema_cookie: 0,
+            schema_format: MAX_SCHEMA_FORMAT,
+            auto_vacuum: AutoVacuum::None,
+            text_encoding: TextEncoding::Utf8,
+            user_version: 0,
+            application_id: 0,
+            sqlite_version: SQLITE_VERSION,
+        }
+    }
+
+    /// Writes the header into the first 100 bytes of page 1.
+    ///
+    /// The bytes of fields that we do not parse stay the same.
+    pub fn write(&self, bytes: &mut [u8]) {
+        let version = match self.journal_mode {
+            JournalMode::Rollback => 1,
+            JournalMode::Wal => 2,
+        };
+        let text_encoding = match self.text_encoding {
+            TextEncoding::Utf8 => 1,
+            TextEncoding::Utf16Le => 2,
+            TextEncoding::Utf16Be => 3,
+        };
+        bytes[..16].copy_from_slice(MAGIC);
+        bytes[16..18].copy_from_slice(&self.page_size.to_header().to_be_bytes());
+        bytes[18..20].fill(version);
+        bytes[20] = self.reserved_space;
+        bytes[21..24].copy_from_slice(&PAYLOAD_FRACTIONS);
+
+        let mut put = |at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        put(24, self.change_counter);
+        put(28, self.page_count.unwrap_or(0));
+        put(32, self.first_freelist_page.map_or(0, PageNo::get));
+        put(36, self.freelist_count);
+        put(40, self.schema_cookie.cast_unsigned());
+        put(44, self.schema_format);
+        put(56, text_encoding);
+        put(60, self.user_version.cast_unsigned());
+        put(68, self.application_id.cast_unsigned());
+        put(92, self.change_counter); // the page count is valid for this change
+        put(96, self.sqlite_version);
+    }
+
     /// Parses the first 100 bytes of a database file.
     pub fn parse(bytes: &[u8; LEN]) -> Result<Self> {
         let u32_at = |at: usize| {
@@ -119,7 +198,7 @@ impl DatabaseHeader {
         if page_size.get() - u32::from(reserved_space) < MIN_USABLE_SIZE {
             return Err(Error::NotADatabase("the reserved space is too large"));
         }
-        if bytes[21..24] != [64, 32, 32] {
+        if bytes[21..24] != PAYLOAD_FRACTIONS {
             return Err(Error::NotADatabase(
                 "the payload fractions are not 64, 32, 32",
             ));
