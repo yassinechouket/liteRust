@@ -1,7 +1,7 @@
 //! Adds, replaces, and deletes the rows of a table.
 
 use crate::btree::balance::{self, Ancestor, Draft};
-use crate::btree::{Level, TableCursor, check_record_len};
+use crate::btree::{Level, Position, check_record_len};
 use crate::format::cell::{self, LeafCell};
 use crate::format::page::{self, PageKind, PageNo};
 use crate::format::varint;
@@ -94,10 +94,10 @@ fn all_or_nothing<T>(pager: &mut Pager, change: impl FnOnce(&mut Pager) -> Resul
 
 /// Finds the leaf for a rowid, and the pages above it.
 fn find_leaf(pager: &Pager, root: PageNo, rowid: i64) -> Result<(Vec<Ancestor>, Level)> {
-    let mut cursor = TableCursor::new(pager, root);
-    cursor.descend_to_leaf(rowid)?;
-    let leaf = cursor.path.pop().expect("a path has at least the root");
-    let ancestors = cursor.path.iter().map(|level| Ancestor {
+    let mut position = Position::new(root);
+    position.descend_to_leaf(pager, rowid)?;
+    let leaf = position.path.pop().expect("a path has at least the root");
+    let ancestors = position.path.iter().map(|level| Ancestor {
         page: level.node.number,
         position: level.position,
     });

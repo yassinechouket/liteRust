@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use crate::support::TempDb;
+use crate::support::{TempDb, assert_healthy};
 
 fn literust(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_literust"))
@@ -423,6 +423,30 @@ addr  opcode         operands
 5     Halt
 ";
     assert_eq!(stdout(&output), expected);
+}
+
+#[test]
+fn the_shell_changes_the_file() {
+    let db = TempDb::new("cli_shell_writes");
+    let path = db.path().to_str().unwrap();
+    literust(&["create", path]);
+    let input = "\
+CREATE TABLE pets(name TEXT NOT NULL, age INT);
+INSERT INTO pets VALUES ('Rex', 3), ('Tom', '5');
+UPDATE pets SET age = age + 1; SELECT * FROM pets;
+DELETE FROM pets WHERE name = 'Rex';
+INSERT INTO pets VALUES (NULL, 1);
+SELECT * FROM pets;";
+    let output = shell(db.path(), input);
+    let rows = "Rex|4\nTom|6\nTom|6\n";
+    assert_eq!(str::from_utf8(&output.stdout), Ok(rows));
+    let errors = "error: NOT NULL constraint failed: pets.name\nerror: 1 statement failed\n";
+    assert_eq!(str::from_utf8(&output.stderr), Ok(errors));
+
+    assert_healthy(&db);
+    let sql = "SELECT name || age FROM pets";
+    let text: String = db.connect().query_row(sql, [], |row| row.get(0)).unwrap();
+    assert_eq!(text, "Tom6");
 }
 
 #[test]

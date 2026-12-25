@@ -25,6 +25,7 @@ pub enum Affinity {
 impl Affinity {
     /// Finds the affinity of a type name. SQLite only looks for a few parts of words.
     pub fn of_type(name: &str) -> Self {
+        let name = unquoted_type(name);
         let name = name.to_ascii_uppercase();
         let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
         if has(&["INT"]) {
@@ -254,6 +255,8 @@ impl Value {
 
     /// Converts the value as a column does, and only if nothing gets lost.
     pub(crate) fn with_affinity(self, affinity: Affinity) -> Self {
+        /// `i64::MIN` as a real number.
+        const SMALLEST_INTEGER: f64 = -9_223_372_036_854_775_808.0;
         match (affinity, self) {
             (Affinity::Text, Self::Integer(n)) => Self::Text(n.to_string()),
             (Affinity::Text, Self::Real(x)) => Self::Text(real_to_text(x)),
@@ -262,10 +265,27 @@ impl Value {
                 Self::Integer(n) => Self::Real(Self::Integer(n).to_real()),
                 value => value,
             },
+            // SQLite has this exception only for a real number, and not for a text.
+            (_, Self::Real(SMALLEST_INTEGER)) => Self::Integer(i64::MIN),
             (_, value) => match value.with_numeric_text() {
-                Self::Real(x) => integer_if_exact(x),
+                Self::Real(x) if !is_negative_zero(x) => integer_if_exact(x),
                 value => value,
             },
+        }
+    }
+
+    /// Turns a real number into the same integer if this saves space in the file.
+    ///
+    /// An integer of up to 6 bytes is shorter than a real number, which always has 8 bytes.
+    /// SQLite does this for `REAL` columns, and reads the value as a real number again.
+    pub(crate) fn shrink_real(self) -> Self {
+        const SIX_BYTES: std::ops::Range<i64> = -(1 << 47)..1 << 47;
+        match self {
+            Self::Real(x) if !is_negative_zero(x) => match integer_if_exact(x) {
+                Self::Integer(n) if SIX_BYTES.contains(&n) => Self::Integer(n),
+                _ => Self::Real(x),
+            },
+            value => value,
         }
     }
 
@@ -281,6 +301,32 @@ impl Value {
             self
         }
     }
+}
+
+/// Returns the part of a type that decides about its affinity, and that messages show.
+///
+/// If the first word has quotes, SQLite ignores all words after it.
+pub(crate) fn unquoted_type(name: &str) -> String {
+    let close = match name.chars().next() {
+        Some('[') => ']',
+        Some(quote @ ('"' | '\'' | '`')) => quote,
+        _ => return name.to_owned(),
+    };
+    let mut unquoted = String::new();
+    let mut rest = name[1..].chars();
+    while let Some(c) = rest.next() {
+        // Two quotes stand for one.
+        if c == close && rest.next() != Some(close) {
+            break;
+        }
+        unquoted.push(c);
+    }
+    unquoted
+}
+
+/// No integer can hold the sign of -0.0.
+fn is_negative_zero(x: f64) -> bool {
+    x == 0.0 && x.is_sign_negative()
 }
 
 /// Returns an integer if the number has no fraction and is inside the limits of `i64`.

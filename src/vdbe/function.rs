@@ -57,7 +57,7 @@ static FUNCTIONS: [Function; 16] = [
     function("substring", 2..=3, |args, _| substr(args)),
     function("trim", 1..=2, |args, _| trim(args, true, true)),
     function("typeof", 1..=1, |args, _| {
-        Ok(Value::Text(type_name(&args[0]).to_owned()))
+        Ok(Value::Text(args[0].type_name().to_owned()))
     }),
     function("upper", 1..=1, |args, _| {
         with_text(&args[0], |text| Value::Text(text.to_ascii_uppercase()))
@@ -91,16 +91,6 @@ fn with_text(value: &Value, code: impl FnOnce(&str) -> Value) -> Result<Value> {
 /// Converts a length or a position in memory. Both are far below the limit of `i64`.
 fn integer(count: usize) -> Value {
     Value::Integer(i64::try_from(count).unwrap_or(i64::MAX))
-}
-
-fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Integer(_) => "integer",
-        Value::Real(_) => "real",
-        Value::Text(_) => "text",
-        Value::Blob(_) => "blob",
-    }
 }
 
 fn abs(value: &Value) -> Result<Value> {

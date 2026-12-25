@@ -10,7 +10,7 @@ use literust::{Database, Rows, Value, sql};
 use crate::{CliResult, with_marked_line};
 
 const HELP: &str = "\
-Write SQL and end it with a semicolon. EXPLAIN shows the program of a query.
+Write SQL and end it with a semicolon. EXPLAIN shows its program.
   .headers on|off   Show the names of the columns
   .help             Show this text
   .quit             Leave the shell
@@ -136,7 +136,11 @@ impl<W: Write> Shell<'_, W> {
     fn statement(&mut self, text: &str) -> CliResult {
         let statements = sql::parse(text).map_err(|error| with_marked_line(text, error))?;
         for statement in &statements {
-            let db = self.open()?;
+            let mut db = self.open()?;
+            if !statement.is_query() {
+                db.change(statement)?;
+                continue;
+            }
             let rows = db.run(statement)?;
             if matches!(statement, Statement::Explain { .. }) {
                 self.write_program(rows)?;

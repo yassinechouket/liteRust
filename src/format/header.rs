@@ -11,7 +11,8 @@ const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// The space on a page that B-trees may use must not be smaller than this.
 const MIN_USABLE_SIZE: u32 = 480;
 
-const MAX_SCHEMA_FORMAT: u32 = 4;
+/// The newest schema format, which new databases use.
+pub(crate) const MAX_SCHEMA_FORMAT: u32 = 4;
 
 /// These three numbers could once change the B-tree rules. Now they must be the same.
 const PAYLOAD_FRACTIONS: [u8; 3] = [64, 32, 32];

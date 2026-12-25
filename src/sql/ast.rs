@@ -50,6 +50,13 @@ pub enum Statement {
     },
 }
 
+impl Statement {
+    /// Returns true if the statement only reads and gives rows.
+    pub fn is_query(&self) -> bool {
+        matches!(self, Self::Select(_) | Self::Explain { .. })
+    }
+}
+
 /// What `EXPLAIN` shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainMode {
@@ -212,6 +219,11 @@ pub struct CreateTable {
     pub without_rowid: bool,
     /// `STRICT`: values must have the type of their column.
     pub strict: bool,
+    /// The statement as it was written, without `IF NOT EXISTS`.
+    ///
+    /// The database stores this text, and reads the columns from it later. It is the only text
+    /// in the tree, so two trees with the same meaning can differ here.
+    pub text: String,
 }
 
 /// One column of a new table.

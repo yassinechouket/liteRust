@@ -8,11 +8,11 @@ use crate::support::{Rng, TempDb, from_sqlite, random_expr, to_sqlite};
 
 type Rows = Vec<Vec<Value>>;
 
-fn run(db: &Database, sql: &str) -> literust::Result<Rows> {
+pub fn run(db: &Database, sql: &str) -> literust::Result<Rows> {
     db.query(sql)?.collect()
 }
 
-fn sqlite_run(conn: &Connection, sql: &str) -> rusqlite::Result<Rows> {
+pub fn sqlite_run(conn: &Connection, sql: &str) -> rusqlite::Result<Rows> {
     let mut statement = conn.prepare(sql)?;
     let count = statement.column_count();
     statement
@@ -76,7 +76,7 @@ const NEW_COLUMNS: &str = "
     ALTER TABLE t ADD COLUMN h TEXT DEFAULT -1.5;
 ";
 
-const VALUES: [&str; 40] = [
+pub const VALUES: [&str; 40] = [
     "NULL",
     "NULL",
     "0",
@@ -119,7 +119,7 @@ const VALUES: [&str; 40] = [
     "x'3130'",
 ];
 
-const OPERANDS: [&str; 62] = [
+pub const OPERANDS: [&str; 62] = [
     "id",
     "n",
     "r",
@@ -184,7 +184,7 @@ const OPERANDS: [&str; 62] = [
     "1000000000000000000000",
 ];
 
-const SHAPES: [&str; 86] = [
+pub const SHAPES: [&str; 86] = [
     "(@ OR @)",
     "(@ AND @)",
     "(@ OR @)",
@@ -798,9 +798,6 @@ fn unsupported_statements_say_what_is_missing() {
         ("SELECT * FROM d", "virtual"),
         ("SELECT * FROM w", "WITHOUT ROWID"),
         ("SELECT * FROM g", "not supported"),
-        ("DELETE FROM t", "change the database"),
-        ("CREATE TABLE u(a)", "change the database"),
-        ("EXPLAIN DELETE FROM t", "change the database"),
         ("EXPLAIN QUERY PLAN SELECT 1", "EXPLAIN QUERY PLAN"),
     ] {
         let error = run(&ours, sql).expect_err(sql);

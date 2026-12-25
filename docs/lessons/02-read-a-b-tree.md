@@ -127,7 +127,7 @@ The search repeats the same two steps on each level: find the position, and go t
 ```rust
 let mut next = Some(self.root);
 while let Some(page) = next {
-	let level = self.descend(page)?;
+	let level = self.descend(pager, page)?;
 	level.position = level.node.lower_bound(rowid)?;
 	next = level.node.child(level.position)?;
 }
@@ -146,12 +146,14 @@ This is the search for 777,777 in `tree.db`:
 `dump` must visit the leaves from left to right. The pages have no link to their neighbour, so the cursor remembers how it came down. It keeps a stack of `(page, position)` pairs, from the root to the leaf:
 
 ```rust
-struct TableCursor<'db> {
+struct Position {
 	path: Vec<Level>,      // each Level has a node and a position
 	rowid: Option<i64>,    // None: not on a row
 	// ...
 }
 ```
+
+(`TableCursor` holds a `Position` and the pager. Lesson 7 explains why they are separate.)
 
 To get the next row, `advance` adds 1 to the position on the leaf. Then `settle` repairs the path until it points to a row again. Each turn of its loop has three cases:
 

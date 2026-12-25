@@ -3,8 +3,9 @@
 //! There are two ways to compile an expression. [`Compiler::value`] stores the result in a
 //! register. [`Compiler::jump_if`] stores nothing and jumps, which is shorter for conditions.
 
-use super::Compiler;
-use super::builder::Label;
+use super::builder::{Builder, Label};
+use super::table::ColumnRef;
+use super::{Compiler, Row};
 use crate::sql::ast::{Arguments, BinaryOp, Expr, LikeOp, UnaryOp};
 use crate::value::{Affinity, Collation};
 use crate::vdbe::{Arithmetic, CompareOp, Comparison, Function, Insn, PatternKind, Reg};
@@ -12,14 +13,6 @@ use crate::{Error, Result, Value};
 
 /// Functions that make one value from many rows.
 const AGGREGATES: [&str; 6] = ["avg", "count", "group_concat", "string_agg", "sum", "total"];
-
-/// What a name in a query means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ColumnRef {
-    Rowid,
-    /// The number of the column in the table.
-    Stored(usize),
-}
 
 /// An operator between two operands, sorted by the code that it needs.
 enum Operator {
@@ -143,6 +136,15 @@ impl Compiler<'_> {
         Ok(dest)
     }
 
+    /// Finds unknown names in an expression that the program never calculates.
+    pub(super) fn check_names(&self, expr: &Expr) -> Result<()> {
+        let mut unused = Compiler {
+            code: Builder::default(),
+            scope: self.scope,
+        };
+        unused.value(expr).map(|_| ())
+    }
+
     /// Calculates the value into the register `dest`.
     pub(super) fn value_into(&mut self, expr: &Expr, dest: Reg) -> Result<()> {
         match expr {
@@ -184,18 +186,24 @@ impl Compiler<'_> {
 
     /// Reads a column of the current row.
     pub(super) fn column_into(&mut self, column: ColumnRef, dest: Reg) {
-        const CURSOR: usize = 0;
-        let ColumnRef::Stored(column) = column else {
-            return self.code.emit(Insn::Rowid {
-                cursor: CURSOR,
-                dest,
-            });
+        let scope = self.scope.expect("the name was found in a table");
+        let cursor = match scope.row {
+            Row::Cursor(cursor) => cursor,
+            Row::Registers { rowid, first } => {
+                let from = match column {
+                    ColumnRef::Rowid => rowid,
+                    ColumnRef::Stored(column) => first + column,
+                };
+                return self.code.emit(Insn::Copy { from, dest });
+            }
         };
-        let table = self.table.as_ref().expect("the name was found in a table");
-        let affinity = table.columns[column].affinity;
-        let default = table.columns[column].default.clone();
+        let ColumnRef::Stored(column) = column else {
+            return self.code.emit(Insn::Rowid { cursor, dest });
+        };
+        let affinity = scope.table.columns[column].affinity;
+        let default = scope.table.columns[column].default.clone();
         self.code.emit(Insn::Column {
-            cursor: CURSOR,
+            cursor,
             column,
             default,
             dest,
@@ -206,9 +214,16 @@ impl Compiler<'_> {
     }
 
     fn unary_into(&mut self, op: UnaryOp, operand: &Expr, dest: Reg) -> Result<()> {
-        match op {
-            UnaryOp::Plus => return self.value_into(operand, dest),
-            UnaryOp::Negate => {
+        match (op, operand) {
+            (UnaryOp::Plus, _) => return self.value_into(operand, dest),
+            (UnaryOp::Negate, Expr::Literal(Value::Integer(n))) if *n != i64::MIN => {
+                self.code.load(-n, dest);
+            }
+            // This also keeps the sign of -0.0.
+            (UnaryOp::Negate, Expr::Literal(Value::Real(x))) => {
+                self.code.load(Value::Real(-x), dest);
+            }
+            (UnaryOp::Negate, _) => {
                 // -x is the same as 0 - x, so the machine needs no instruction for it.
                 let left = self.code.register();
                 self.code.load(0, left);
@@ -220,11 +235,11 @@ impl Compiler<'_> {
                     dest,
                 });
             }
-            UnaryOp::BitNot => {
+            (UnaryOp::BitNot, _) => {
                 let from = self.value(operand)?;
                 self.code.emit(Insn::BitNot { from, dest });
             }
-            UnaryOp::Not => {
+            (UnaryOp::Not, _) => {
                 let from = self.value(operand)?;
                 self.code.emit(Insn::Not { from, dest });
             }
@@ -520,8 +535,10 @@ impl Compiler<'_> {
     fn affinity(&self, expr: &Expr) -> Result<Option<Affinity>> {
         Ok(match expr {
             Expr::Column { table, name } => {
-                Some(match (self.resolve(table.as_deref(), name)?, &self.table) {
-                    (ColumnRef::Stored(column), Some(table)) => table.columns[column].affinity,
+                Some(match (self.resolve(table.as_deref(), name)?, self.scope) {
+                    (ColumnRef::Stored(column), Some(scope)) => {
+                        scope.table.columns[column].affinity
+                    }
                     _ => Affinity::Integer,
                 })
             }
@@ -536,9 +553,9 @@ impl Compiler<'_> {
         match expr {
             Expr::Collate { collation, .. } => Collation::from_name(collation).map(Some),
             Expr::Column { table, name } => {
-                Ok(match (self.resolve(table.as_deref(), name)?, &self.table) {
-                    (ColumnRef::Stored(column), Some(table)) => {
-                        Some(table.columns[column].collation)
+                Ok(match (self.resolve(table.as_deref(), name)?, self.scope) {
+                    (ColumnRef::Stored(column), Some(scope)) => {
+                        Some(scope.table.columns[column].collation)
                     }
                     _ => None,
                 })
@@ -558,20 +575,11 @@ impl Compiler<'_> {
 
     /// Finds the column with this name.
     pub(super) fn resolve(&self, table_name: Option<&str>, name: &str) -> Result<ColumnRef> {
-        let is_rowid = || {
-            let rowid_names = ["rowid", "_rowid_", "oid"];
-            rowid_names.iter().any(|n| n.eq_ignore_ascii_case(name))
-        };
-        let is_right_table =
-            table_name.is_none_or(|table_name| table_name.eq_ignore_ascii_case(self.table_name));
-        let found = match &self.table {
-            Some(table) if is_right_table => match table.column(name) {
-                Some(column) if table.rowid_column == Some(column) => Some(ColumnRef::Rowid),
-                Some(column) => Some(ColumnRef::Stored(column)),
-                None => is_rowid().then_some(ColumnRef::Rowid),
-            },
-            _ => None,
-        };
+        let found = self.scope.and_then(|scope| {
+            let is_right_table =
+                table_name.is_none_or(|name| name.eq_ignore_ascii_case(scope.name));
+            is_right_table.then(|| scope.table.resolve(name)).flatten()
+        });
         found.ok_or_else(|| {
             let table = table_name.map(|table| format!("{table}."));
             Error::NoSuchColumn(format!("{}{name}", table.unwrap_or_default()))
@@ -595,7 +603,7 @@ fn has_collate(expr: &Expr) -> bool {
 }
 
 /// Returns the expressions directly inside another one.
-fn children(expr: &Expr) -> Vec<&Expr> {
+pub(super) fn children(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::Literal(_) | Expr::Boolean(_) | Expr::Column { .. } => Vec::new(),
         Expr::Unary { operand, .. } => vec![operand],

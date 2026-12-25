@@ -105,6 +105,21 @@ const STATEMENTS: [(&str, &str); 24] = [
     ),
 ];
 
+/// Parses statements, and removes the only text that is in the tree.
+fn tree(sql: &str) -> Vec<Statement> {
+    let mut statements = parse(sql).unwrap();
+    for statement in &mut statements {
+        let statement = match statement {
+            Statement::Explain { statement, .. } => statement,
+            statement => statement,
+        };
+        if let Statement::CreateTable(table) = statement {
+            table.text.clear();
+        }
+    }
+    statements
+}
+
 /// Parses one statement and writes it back.
 fn printed(sql: &str) -> String {
     let statements = parse(sql).unwrap_or_else(|err| panic!("{sql}\n{err}"));
@@ -543,7 +558,7 @@ fn keywords_are_names_in_the_same_places_as_in_sqlite() {
             // A quoted keyword is always a name, and the printed name keeps its meaning.
             let sql = template.replace('?', &format!("\"{word}\""));
             let ours = printed(&sql);
-            assert_eq!(parse(&ours).unwrap(), parse(&sql).unwrap(), "{ours}");
+            assert_eq!(tree(&ours), tree(&sql), "{ours}");
             assert_ne!(sqlite_verdict(&db, &ours), Verdict::SyntaxError, "{ours}");
         }
     }
@@ -556,7 +571,7 @@ fn printed_statements_mean_the_same() {
     for (sql, expected) in STATEMENTS {
         let ours = printed(sql);
         assert_eq!(ours, expected);
-        assert_eq!(parse(&ours).unwrap(), parse(sql).unwrap(), "{ours}");
+        assert_eq!(tree(&ours), tree(sql), "{ours}");
         assert!(
             assert_same_verdict(&db, sql) || sql.contains("AUTOINCREMENT"),
             "{sql}"
@@ -602,7 +617,7 @@ fn damaged_statements_are_valid_exactly_when_sqlite_accepts_them() {
             if let Ok(statements) = parse(&sql) {
                 valid += 1;
                 let ours = statements[0].to_string();
-                assert_eq!(parse(&ours).unwrap(), statements, "{sql}\n{ours}");
+                assert_eq!(tree(&ours), tree(&sql), "{sql}\n{ours}");
             } else {
                 wrong += 1;
             }
@@ -733,7 +748,7 @@ fn deep_expressions_are_an_error_and_not_a_stack_overflow() {
     // Our parentheses can double the number of levels.
     for sql in deep(49) {
         let ours = printed(&sql);
-        assert_eq!(parse(&ours).unwrap(), parse(&sql).unwrap());
+        assert_eq!(tree(&ours), tree(&sql));
     }
     // Each side alone is small enough, but not both together.
     let chain = " + 1".repeat(60);
@@ -887,6 +902,14 @@ fn column_definitions_match_table_info() {
         panic!("not a table");
     };
     assert_eq!(table.name, "my table");
+    // SQLite builds the same text from the statement.
+    assert_eq!(table.text, stored);
+    let text = |sql| match &parse(sql).unwrap()[..] {
+        [Statement::CreateTable(table)] => table.text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let sql = "create  table if not exists T ( a ) ; ";
+    assert_eq!(text(sql), "CREATE TABLE T ( a )");
     let ours: Vec<_> = table
         .columns
         .iter()

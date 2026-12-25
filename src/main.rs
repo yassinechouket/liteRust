@@ -23,7 +23,7 @@ use shell::Input;
 
 const USAGE: &str = "\
 Usage:
-  literust <file.db>                       Run SQL queries, one after the other
+  literust <file.db>                       Run SQL statements, one after the other
   literust info <file.db>                  Show the database header and the header of page 1
   literust tables <file.db>                List the tables with the size of their trees
   literust dump <file.db> <table>          Print the stored values of every row
