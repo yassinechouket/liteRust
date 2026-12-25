@@ -2,11 +2,13 @@
 
 mod compare;
 mod convert;
+mod strict;
 
 use std::fmt;
 
 pub(crate) use compare::Collation;
-pub(crate) use convert::Affinity;
+pub(crate) use convert::{Affinity, unquoted_type};
+pub(crate) use strict::StrictType;
 
 /// One SQL value. SQLite has exactly these five storage classes.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +23,19 @@ pub enum Value {
     Text(String),
     /// Raw bytes.
     Blob(Vec<u8>),
+}
+
+impl Value {
+    /// Returns the name of the storage class, as the function `typeof` does.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Integer(_) => "integer",
+            Self::Real(_) => "real",
+            Self::Text(_) => "text",
+            Self::Blob(_) => "blob",
+        }
+    }
 }
 
 impl From<i64> for Value {

@@ -10,11 +10,15 @@ mod operator;
 mod pattern;
 
 pub use function::Function;
-pub use insn::{Address, Insn, Reg};
+pub use insn::{Address, CursorId, Insn, Reg};
 pub use operator::{Arithmetic, CompareOp, Comparison};
 pub use pattern::PatternKind;
 
-use crate::btree::TableCursor;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::mem;
+
+use crate::btree::{self, Position};
+use crate::format::page::PageNo;
 use crate::format::record;
 use crate::pager::Pager;
 use crate::value::Affinity;
@@ -64,39 +68,28 @@ impl Program {
     }
 }
 
-/// The rows of a running statement.
+/// The rows of a running query.
 ///
 /// The machine only works when somebody asks for the next row. It then runs until the next
 /// `ResultRow` and pauses there. A large table never has to fit into memory.
 #[derive(Debug)]
 pub struct Rows<'db> {
     pager: &'db Pager,
-    program: Program,
-    /// The address of the next instruction. After the end, no instruction has it.
-    next: Address,
-    registers: Vec<Value>,
-    cursors: Vec<Cursor<'db>>,
+    machine: Machine,
 }
 
-/// A place in a table, with the values of its row.
-#[derive(Debug)]
-struct Cursor<'db> {
-    tree: TableCursor<'db>,
-    /// The decoded row. We decode it when a program reads its first column.
-    row: Option<Vec<Value>>,
-}
-
-impl Cursor<'_> {
-    fn column(&mut self, column: usize, default: &Value) -> Result<Value> {
-        if self.row.is_none() {
-            let record = self
-                .tree
-                .record()?
-                .ok_or(Error::Corrupt("a cursor is not on a row"))?;
-            self.row = Some(record::decode(&record)?);
+impl<'db> Rows<'db> {
+    /// Starts a program that does not change the database.
+    pub(crate) fn new(pager: &'db Pager, program: Program) -> Self {
+        Self {
+            pager,
+            machine: Machine::new(program),
         }
-        let value = self.row.as_ref().and_then(|row| row.get(column));
-        Ok(value.unwrap_or(default).clone())
+    }
+
+    /// Returns the names of the columns.
+    pub fn columns(&self) -> &[String] {
+        &self.machine.program.columns
     }
 }
 
@@ -104,36 +97,166 @@ impl Iterator for Rows<'_> {
     type Item = Result<Vec<Value>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let row = self.run();
-        if row.is_err() {
-            self.next = self.program.code.len();
-        }
-        row.transpose()
+        self.machine.run(&mut Access::Read(self.pager)).transpose()
     }
 }
 
-impl<'db> Rows<'db> {
-    pub(crate) fn new(pager: &'db Pager, program: Program) -> Self {
+/// Runs a program to its end, and saves its changes. Returns the number of changed rows.
+///
+/// After an error, the database is as it was before, except for `OR FAIL`.
+pub(crate) fn execute(program: Program, pager: &mut Pager) -> Result<u64> {
+    let mut machine = Machine::new(program);
+    let result = loop {
+        match machine.run(&mut Access::Write(pager)) {
+            Ok(Some(_)) => {} // nobody wants the rows
+            Ok(None) => break Ok(machine.changed_rows),
+            Err(error) => break Err(error),
+        }
+    };
+    if result.is_err() && !machine.keeps_changes {
+        pager.rollback();
+        return result;
+    }
+    // A commit that fails may already have changed the file. Step 8 solves this.
+    pager.commit().inspect_err(|_| pager.rollback())?;
+    result
+}
+
+/// What the machine may do with the database.
+///
+/// The machine borrows the pager only while it runs. So the compiler accepts many queries at the
+/// same time, but no query next to a change.
+#[derive(Debug)]
+enum Access<'a> {
+    Read(&'a Pager),
+    Write(&'a mut Pager),
+}
+
+impl Access<'_> {
+    fn pager(&self) -> &Pager {
+        match self {
+            Self::Read(pager) => pager,
+            Self::Write(pager) => pager,
+        }
+    }
+
+    fn pager_mut(&mut self) -> &mut Pager {
+        match self {
+            Self::Read(_) => panic!("a program with changes needs `execute`"),
+            Self::Write(pager) => pager,
+        }
+    }
+}
+
+/// The state of a running program.
+#[derive(Debug)]
+struct Machine {
+    program: Program,
+    /// The address of the next instruction. After the end, no instruction has it.
+    next: Address,
+    registers: Vec<Value>,
+    cursors: Vec<Cursor>,
+    changed_rows: u64,
+    /// Whether the changes before an error stay.
+    keeps_changes: bool,
+}
+
+/// A place in a table or in a list of rows.
+#[derive(Debug)]
+enum Cursor {
+    Table {
+        position: Position,
+        /// The decoded row. We decode it when a program reads its first column.
+        row: Option<Vec<Value>>,
+    },
+    List {
+        rows: Vec<Vec<Value>>,
+        current: usize,
+    },
+}
+
+impl Cursor {
+    fn table(root: PageNo) -> Self {
+        Self::Table {
+            position: Position::new(root),
+            row: None,
+        }
+    }
+
+    /// Returns the place in the table, and forgets the row there because the place will change.
+    fn position(&mut self) -> &mut Position {
+        match self {
+            Self::Table { position, row } => {
+                *row = None;
+                position
+            }
+            Self::List { .. } => panic!("this instruction needs a table"),
+        }
+    }
+
+    /// Moves to the first row. Returns false if there is none.
+    fn first(&mut self, pager: &Pager) -> Result<bool> {
+        match self {
+            Self::Table { .. } => self.position().first(pager),
+            Self::List { rows, current } => {
+                *current = 0;
+                Ok(!rows.is_empty())
+            }
+        }
+    }
+
+    /// Moves to the next row. Returns false if there is none.
+    fn advance(&mut self, pager: &Pager) -> Result<bool> {
+        match self {
+            Self::Table { .. } => self.position().advance(pager),
+            Self::List { rows, current } => {
+                *current += 1;
+                Ok(*current < rows.len())
+            }
+        }
+    }
+
+    fn column(&mut self, pager: &Pager, column: usize, default: &Value) -> Result<Value> {
+        let row = match self {
+            Self::List { rows, current } => &rows[*current],
+            Self::Table { row: Some(row), .. } => row,
+            Self::Table { position, row } => {
+                let record = position
+                    .record(pager)?
+                    .ok_or(Error::Corrupt("a cursor is not on a row"))?;
+                row.insert(record::decode(&record)?)
+            }
+        };
+        Ok(row.get(column).unwrap_or(default).clone())
+    }
+}
+
+impl Machine {
+    fn new(program: Program) -> Self {
         Self {
-            pager,
             next: 0,
             registers: vec![Value::Null; program.register_count],
             cursors: Vec::new(),
+            changed_rows: 0,
+            keeps_changes: false,
             program,
         }
     }
 
-    /// Returns the names of the columns.
-    pub fn columns(&self) -> &[String] {
-        &self.program.columns
+    /// Runs until the next row, or until the end. After an error, the program is at its end.
+    fn run(&mut self, access: &mut Access<'_>) -> Result<Option<Vec<Value>>> {
+        let result = self.run_to_row(access);
+        if !matches!(result, Ok(Some(_))) {
+            self.next = self.program.code.len();
+        }
+        result
     }
 
-    /// Runs until the next row, or until the end.
     #[expect(
         clippy::too_many_lines,
         reason = "one arm for each instruction is easier to read than a function for each"
     )]
-    fn run(&mut self) -> Result<Option<Vec<Value>>> {
+    fn run_to_row(&mut self, access: &mut Access<'_>) -> Result<Option<Vec<Value>>> {
         let registers = &mut self.registers;
         while let Some(insn) = self.program.code.get(self.next) {
             self.next += 1;
@@ -142,23 +265,51 @@ impl<'db> Rows<'db> {
             match insn {
                 Insn::OpenRead { cursor, root } => {
                     debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
-                    self.cursors.push(Cursor {
-                        tree: TableCursor::new(self.pager, *root),
-                        row: None,
+                    self.cursors.push(Cursor::table(*root));
+                }
+                Insn::OpenWrite { cursor, root } => {
+                    debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
+                    access.pager().check_writable()?;
+                    self.cursors.push(Cursor::table(*root));
+                }
+                Insn::OpenList { cursor } => {
+                    debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
+                    self.cursors.push(Cursor::List {
+                        rows: Vec::new(),
+                        current: 0,
                     });
                 }
+                Insn::Append {
+                    cursor,
+                    start,
+                    count,
+                } => match &mut self.cursors[*cursor] {
+                    Cursor::List { rows, .. } => {
+                        rows.push(registers[*start..start + count].to_vec());
+                    }
+                    Cursor::Table { .. } => panic!("this instruction needs a list"),
+                },
                 Insn::Rewind { cursor, if_empty } => {
-                    let cursor = &mut self.cursors[*cursor];
-                    cursor.row = None;
-                    if !cursor.tree.first()? {
+                    if !self.cursors[*cursor].first(access.pager())? {
                         jump = Some(*if_empty);
                     }
                 }
                 Insn::Next { cursor, if_more } => {
-                    let cursor = &mut self.cursors[*cursor];
-                    cursor.row = None;
-                    if cursor.tree.advance()? {
+                    if self.cursors[*cursor].advance(access.pager())? {
                         jump = Some(*if_more);
+                    }
+                }
+                Insn::SeekRowid {
+                    cursor,
+                    rowid,
+                    if_missing,
+                } => {
+                    let rowid = registers[*rowid].to_integer();
+                    if !self.cursors[*cursor]
+                        .position()
+                        .seek(access.pager(), rowid)?
+                    {
+                        jump = Some(*if_missing);
                     }
                 }
                 Insn::Column {
@@ -166,9 +317,15 @@ impl<'db> Rows<'db> {
                     column,
                     default,
                     dest,
-                } => registers[*dest] = self.cursors[*cursor].column(*column, default)?,
+                } => {
+                    let cursor = &mut self.cursors[*cursor];
+                    registers[*dest] = cursor.column(access.pager(), *column, default)?;
+                }
                 Insn::Rowid { cursor, dest } => {
-                    let rowid = self.cursors[*cursor].tree.rowid();
+                    let rowid = match &self.cursors[*cursor] {
+                        Cursor::Table { position, .. } => position.rowid(),
+                        Cursor::List { .. } => None,
+                    };
                     registers[*dest] = rowid.map_or(Value::Null, Value::Integer);
                 }
                 Insn::RealAffinity { reg } => {
@@ -178,6 +335,7 @@ impl<'db> Rows<'db> {
                 }
 
                 Insn::Load { value, dest } => registers[*dest] = value.clone(),
+                Insn::Copy { from, dest } => registers[*dest] = registers[*from].clone(),
                 Insn::Arithmetic {
                     op,
                     left,
@@ -191,7 +349,7 @@ impl<'db> Rows<'db> {
                     };
                 }
                 Insn::Cast { reg, affinity } => {
-                    let value = std::mem::replace(&mut registers[*reg], Value::Null);
+                    let value = mem::replace(&mut registers[*reg], Value::Null);
                     registers[*reg] = value.cast(*affinity)?;
                 }
                 Insn::Like {
@@ -263,7 +421,13 @@ impl<'db> Rows<'db> {
                 }
 
                 Insn::MustBeInt { reg } => {
-                    let value = registers[*reg].clone().with_affinity(Affinity::Numeric);
+                    let value = match registers[*reg].clone().with_affinity(Affinity::Numeric) {
+                        // Only this instruction accepts -0.0, and not the text '-0.0'.
+                        Value::Real(0.0) if matches!(registers[*reg], Value::Real(_)) => {
+                            Value::Integer(0)
+                        }
+                        value => value,
+                    };
                     if !matches!(value, Value::Integer(_)) {
                         return Err(Error::Invalid("datatype mismatch".to_owned()));
                     }
@@ -286,15 +450,117 @@ impl<'db> Rows<'db> {
                 Insn::ResultRow { start, count } => {
                     return Ok(Some(registers[*start..start + count].to_vec()));
                 }
+
+                Insn::NewRowid { cursor, dest } => {
+                    let position = self.cursors[*cursor].position();
+                    registers[*dest] = Value::Integer(new_rowid(position, access.pager())?);
+                }
+                Insn::ApplyAffinity { start, affinities } => {
+                    for (reg, affinity) in registers[*start..].iter_mut().zip(affinities) {
+                        *reg = mem::replace(reg, Value::Null).with_affinity(*affinity);
+                    }
+                }
+                Insn::CheckType {
+                    reg,
+                    strict_type,
+                    column,
+                } => {
+                    let value = &registers[*reg];
+                    if !strict_type.accepts(value) {
+                        let value_type = match value {
+                            Value::Integer(_) => "INT".to_owned(),
+                            _ => value.type_name().to_ascii_uppercase(),
+                        };
+                        return Err(Error::Constraint(format!(
+                            "cannot store {value_type} value in {} column {column}",
+                            strict_type.name(),
+                        )));
+                    }
+                }
+                Insn::ShrinkReal { reg } => {
+                    registers[*reg] = mem::replace(&mut registers[*reg], Value::Null).shrink_real();
+                }
+                Insn::Insert {
+                    cursor,
+                    rowid,
+                    start,
+                    count,
+                } => {
+                    let rowid = registers[*rowid].to_integer();
+                    let record = record::encode(&registers[*start..start + count]);
+                    let root = leave_tables(&mut self.cursors, *cursor);
+                    btree::insert(access.pager_mut(), root, rowid, &record)?;
+                    // Page 1 has the list of tables, which are not rows of the user.
+                    self.changed_rows += u64::from(root != PageNo::FIRST);
+                }
+                Insn::Delete {
+                    cursor,
+                    rowid,
+                    is_counted,
+                } => {
+                    let rowid = registers[*rowid].to_integer();
+                    let root = leave_tables(&mut self.cursors, *cursor);
+                    let found = btree::delete(access.pager_mut(), root, rowid)?;
+                    self.changed_rows += u64::from(found && *is_counted);
+                }
+                Insn::CreateTree { dest } => {
+                    let root = btree::create(access.pager_mut())?;
+                    registers[*dest] = Value::Integer(root.get().into());
+                }
+                Insn::ChangeSchema => access.pager_mut().mark_schema_changed()?,
+                Insn::Fail {
+                    message,
+                    keep_changes,
+                } => {
+                    self.keeps_changes = *keep_changes;
+                    return Err(Error::Constraint(message.clone()));
+                }
                 Insn::Halt => break,
             }
             if let Some(address) = jump {
                 self.next = address;
             }
         }
-        self.next = self.program.code.len();
         Ok(None)
     }
+}
+
+/// Moves all cursors away from their rows, because a change can move the rows to other pages.
+///
+/// Returns the root page of the table that will change.
+fn leave_tables(cursors: &mut [Cursor], changed: CursorId) -> PageNo {
+    for cursor in cursors.iter_mut() {
+        if let Cursor::Table { .. } = cursor {
+            cursor.position().reset();
+        }
+    }
+    cursors[changed].position().root()
+}
+
+/// Finds a rowid that no row has.
+fn new_rowid(position: &mut Position, pager: &Pager) -> Result<i64> {
+    const ATTEMPTS: usize = 100;
+    let largest = if position.last(pager)? {
+        position.rowid()
+    } else {
+        None
+    };
+    let Some(largest) = largest else {
+        return Ok(1);
+    };
+    if let Some(next) = largest.checked_add(1) {
+        return Ok(next);
+    }
+    // The largest possible rowid is in use, so SQLite looks for a gap at random places.
+    for _ in 0..ATTEMPTS {
+        // The standard library has no random numbers, but it chooses random keys for its hashes.
+        let random = RandomState::new().build_hasher().finish();
+        let rowid = (random >> 2).cast_signed() + 1;
+        if !position.seek(pager, rowid)? {
+            return Ok(rowid);
+        }
+    }
+    Err(Error::Invalid("database or disk is full".to_owned()))
 }
 
 /// SQL has no type for true and false. It uses 1, 0, and NULL.

@@ -615,6 +615,7 @@ impl Parser<'_> {
 
     fn create_table(&mut self) -> Result<CreateTable> {
         let if_not_exists = self.if_not_exists()?;
+        let start = self.tokens[self.at].1.start;
         let name = self.object_name()?;
         self.refuse(&["AS"], "CREATE TABLE with AS")?;
         self.expect_symbol("(")?;
@@ -636,6 +637,7 @@ impl Parser<'_> {
             constraints,
             without_rowid: false,
             strict: false,
+            text: String::new(),
         };
         // SQLite accepts a comma even before the first option.
         let mut has_option =
@@ -650,12 +652,29 @@ impl Parser<'_> {
             }
             has_option = self.eat_symbol(",");
         }
+        // After an option, SQLite also keeps the spaces and comments before the semicolon.
+        let end = if table.strict || table.without_rowid {
+            self.tokens[self.at].1.start
+        } else {
+            self.tokens[self.at - 1].1.end
+        };
+        table.text = format!("CREATE TABLE {}", &self.sql[start..end]);
         Ok(table)
     }
 
     fn column_def(&mut self) -> Result<ColumnDef> {
         let name = self.name()?;
-        let type_name = self.type_name()?;
+        let start = self.at;
+        let mut type_name = self.type_name()?;
+        // Without an expression after them, SQLite ignores the words GENERATED ALWAYS.
+        let text_of = |token: usize| &self.sql[self.tokens[token].1.clone()];
+        if self.at >= start + 2
+            && text_of(self.at - 2).eq_ignore_ascii_case("GENERATED")
+            && text_of(self.at - 1).eq_ignore_ascii_case("ALWAYS")
+        {
+            let text = self.tokens[start].1.start..self.tokens[self.at - 3].1.end;
+            type_name = (self.at > start + 2).then(|| self.sql[text].to_owned());
+        }
         let mut constraints = Vec::new();
         loop {
             if self.eat_keyword("CONSTRAINT") {

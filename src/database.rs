@@ -11,7 +11,7 @@ use crate::pager::{Pager, SideFile};
 use crate::schema::{OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, SchemaObject};
 use crate::sql;
 use crate::sql::ast::Statement;
-use crate::vdbe::Rows;
+use crate::vdbe::{self, Rows};
 use crate::{Error, Result};
 
 /// An open database.
@@ -31,14 +31,22 @@ pub struct Database {
 }
 
 impl Database {
-    /// Opens a database file for reading.
+    /// Opens a database file. Without the permission to write, you can still read it.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Unsupported`] if we could show wrong data. This happens for
     /// UTF-16 text, and when a part of the data is in a `-wal` or `-journal` file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let pager = Pager::open(path.as_ref())?;
+        Self::new(Pager::open(path.as_ref())?)
+    }
+
+    /// Uses the pages of a pager, whose file can also be in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`open`](Self::open).
+    pub fn new(pager: Pager) -> Result<Self> {
         if pager.header().text_encoding != TextEncoding::Utf8 {
             return Err(Error::Unsupported("the database stores text as UTF-16"));
         }
@@ -78,14 +86,59 @@ impl Database {
         }
     }
 
-    /// Starts a statement that is already parsed.
+    /// Starts a query that is already parsed. `EXPLAIN` is a query for every statement.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Unsupported`] if liteRust cannot run the statement yet, and other errors
     /// if a table, a column, or a function does not exist.
     pub fn run(&self, statement: &Statement) -> Result<Rows<'_>> {
+        if !statement.is_query() {
+            let message = "this statement changes the database, so it needs `execute`";
+            return Err(Error::Invalid(message.to_owned()));
+        }
         Ok(Rows::new(&self.pager, compile(statement, &self.schema()?)?))
+    }
+
+    /// Runs one or more statements, and returns how many rows they changed.
+    ///
+    /// Each statement saves its own changes. After an error, the changes of the earlier
+    /// statements stay, and the later statements do not run.
+    ///
+    /// Nothing protects the file yet if the computer stops during a change, or if two programs
+    /// change it at the same time. Step 8 adds this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Constraint`] if a row breaks a rule of its table, [`Error::Syntax`] if
+    /// the text is not SQL, and the errors of [`run`](Self::run). After a syntax error, no
+    /// statement has run.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// let mut db = literust::Database::open("people.db")?;
+    /// db.execute("CREATE TABLE pets(name TEXT NOT NULL, age INT)")?;
+    /// let count = db.execute("INSERT INTO pets VALUES ('Rex', 3), ('Tom', 5)")?;
+    /// assert_eq!(count, 2);
+    /// # Ok::<(), literust::Error>(())
+    /// ```
+    pub fn execute(&mut self, sql: &str) -> Result<u64> {
+        let mut count = 0;
+        for statement in sql::parse(sql)? {
+            count += self.change(&statement)?;
+        }
+        Ok(count)
+    }
+
+    /// Runs a statement that is already parsed, and returns how many rows it changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`execute`](Self::execute).
+    pub fn change(&mut self, statement: &Statement) -> Result<u64> {
+        let program = compile(statement, &self.schema()?)?;
+        vdbe::execute(program, &mut self.pager)
     }
 
     /// Reads the list of tables, indexes, views, and triggers.

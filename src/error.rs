@@ -25,6 +25,8 @@ pub enum Error {
     NoSuchFunction(String),
     /// The SQL follows the grammar, but it has no result, for example after an overflow.
     Invalid(String),
+    /// A row breaks a rule of its table, such as `NOT NULL` (`SQLITE_CONSTRAINT`).
+    Constraint(String),
     /// The SQL text does not follow the grammar (`SQLITE_ERROR`).
     Syntax {
         /// What is wrong.
@@ -53,7 +55,7 @@ impl fmt::Display for Error {
             Self::NoSuchTable(name) => write!(f, "no such table: {name}"),
             Self::NoSuchColumn(name) => write!(f, "no such column: {name}"),
             Self::NoSuchFunction(name) => write!(f, "no such function: {name}"),
-            Self::Invalid(message) => f.write_str(message),
+            Self::Invalid(message) | Self::Constraint(message) => f.write_str(message),
             Self::Syntax { message, .. } => write!(f, "syntax error: {message}"),
         }
     }

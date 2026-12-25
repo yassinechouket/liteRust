@@ -33,6 +33,15 @@ const MAX_DEPTH: usize = 20;
 #[derive(Debug)]
 pub struct TableCursor<'db> {
     pager: &'db Pager,
+    position: Position,
+}
+
+/// A place in a table tree, which is a cursor without its pager.
+///
+/// Because it does not borrow the pager, the machine can change a table between two reads. The
+/// place then has no meaning any more, so the machine calls [`reset`](Self::reset) before.
+#[derive(Debug)]
+pub(crate) struct Position {
     root: PageNo,
     /// The pages from the root to the current leaf, with the position in each.
     path: Vec<Level>,
@@ -52,32 +61,23 @@ impl<'db> TableCursor<'db> {
     pub fn new(pager: &'db Pager, root: PageNo) -> Self {
         Self {
             pager,
-            root,
-            path: Vec::new(),
-            rowid: None,
+            position: Position::new(root),
         }
     }
 
     /// Returns the page where the tree starts.
     pub fn root(&self) -> PageNo {
-        self.root
+        self.position.root
     }
 
     /// Moves to the first row. Returns false if the table is empty.
     pub fn first(&mut self) -> Result<bool> {
-        self.reset();
-        self.descend(self.root)?;
-        self.settle(None)
+        self.position.first(self.pager)
     }
 
     /// Moves to the next row. Returns false if there are no more rows.
     pub fn advance(&mut self) -> Result<bool> {
-        let previous = self.rowid.take();
-        let (Some(leaf), Some(_)) = (self.path.last_mut(), previous) else {
-            return Ok(false);
-        };
-        leaf.position += 1;
-        self.settle(previous)
+        self.position.advance(self.pager)
     }
 
     /// Moves to the row with this rowid. Returns false if there is no such row.
@@ -85,32 +85,91 @@ impl<'db> TableCursor<'db> {
     /// Without such a row, the cursor moves to the row with the next larger rowid,
     /// or to no row if all rowids are smaller.
     pub fn seek(&mut self, rowid: i64) -> Result<bool> {
-        self.descend_to_leaf(rowid)?;
-        // Every row from here on must have at least this rowid.
-        self.settle(rowid.checked_sub(1))?;
-        Ok(self.rowid == Some(rowid))
+        self.position.seek(self.pager, rowid)
     }
 
     /// Returns the rowid of the current row, or `None` if the cursor is not on a row.
     pub fn rowid(&self) -> Option<i64> {
-        self.rowid
+        self.position.rowid
     }
 
     /// Reads the record of the current row, or `None` if the cursor is not on a row.
     pub fn record(&self) -> Result<Option<Vec<u8>>> {
-        let (Some(leaf), Some(_)) = (self.path.last(), self.rowid) else {
-            return Ok(None);
-        };
-        let cell = leaf.node.leaf_cell(leaf.position)?;
-        read_record(self.pager, &cell).map(Some)
+        self.position.record(self.pager)
     }
 
     /// Returns the pages from the root to the leaf of the current row.
     pub fn path(&self) -> impl Iterator<Item = PageNo> {
-        self.path.iter().map(|level| level.node.number)
+        self.position.path.iter().map(|level| level.node.number)
+    }
+}
+
+impl Position {
+    pub(crate) fn new(root: PageNo) -> Self {
+        Self {
+            root,
+            path: Vec::new(),
+            rowid: None,
+        }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn root(&self) -> PageNo {
+        self.root
+    }
+
+    pub(crate) fn rowid(&self) -> Option<i64> {
+        self.rowid
+    }
+
+    pub(crate) fn first(&mut self, pager: &Pager) -> Result<bool> {
+        self.reset();
+        self.descend(pager, self.root)?;
+        self.settle(pager, None)
+    }
+
+    /// Moves to the last row. Returns false if the table is empty.
+    pub(crate) fn last(&mut self, pager: &Pager) -> Result<bool> {
+        self.reset();
+        let mut next = Some(self.root);
+        while let Some(page) = next {
+            let level = self.descend(pager, page)?;
+            let Some(last) = level.node.positions().checked_sub(1) else {
+                return Ok(false);
+            };
+            level.position = last;
+            next = level.node.child(last)?;
+        }
+        let leaf = self.path.last().expect("a path has at least the root");
+        self.rowid = Some(leaf.node.rowid(leaf.position)?);
+        Ok(true)
+    }
+
+    pub(crate) fn advance(&mut self, pager: &Pager) -> Result<bool> {
+        let previous = self.rowid.take();
+        let (Some(leaf), Some(_)) = (self.path.last_mut(), previous) else {
+            return Ok(false);
+        };
+        leaf.position += 1;
+        self.settle(pager, previous)
+    }
+
+    pub(crate) fn seek(&mut self, pager: &Pager, rowid: i64) -> Result<bool> {
+        self.descend_to_leaf(pager, rowid)?;
+        // Every row from here on must have at least this rowid.
+        self.settle(pager, rowid.checked_sub(1))?;
+        Ok(self.rowid == Some(rowid))
+    }
+
+    pub(crate) fn record(&self, pager: &Pager) -> Result<Option<Vec<u8>>> {
+        let (Some(leaf), Some(_)) = (self.path.last(), self.rowid) else {
+            return Ok(None);
+        };
+        let cell = leaf.node.leaf_cell(leaf.position)?;
+        read_record(pager, &cell).map(Some)
+    }
+
+    /// Leaves the current row, and gives back the pages on the way to it.
+    pub(crate) fn reset(&mut self) {
         self.path.clear();
         self.rowid = None;
     }
@@ -118,11 +177,11 @@ impl<'db> TableCursor<'db> {
     /// Goes to the leaf for a rowid, and there to the first row that is not smaller.
     ///
     /// The position can also be after the last row of the leaf.
-    fn descend_to_leaf(&mut self, rowid: i64) -> Result<()> {
+    fn descend_to_leaf(&mut self, pager: &Pager, rowid: i64) -> Result<()> {
         self.reset();
         let mut next = Some(self.root);
         while let Some(page) = next {
-            let level = self.descend(page)?;
+            let level = self.descend(pager, page)?;
             level.position = level.node.lower_bound(rowid)?;
             next = level.node.child(level.position)?;
         }
@@ -130,11 +189,11 @@ impl<'db> TableCursor<'db> {
     }
 
     /// Reads a page and adds it to the end of the path, at its first position.
-    fn descend(&mut self, page: PageNo) -> Result<&mut Level> {
+    fn descend(&mut self, pager: &Pager, page: PageNo) -> Result<&mut Level> {
         if self.path.len() == MAX_DEPTH {
             return Err(Error::Corrupt("a table tree is too deep"));
         }
-        let node = Node::read(self.pager, page)?;
+        let node = Node::read(pager, page)?;
         if node.cells() == 0 && !self.path.is_empty() {
             return Err(Error::Corrupt("a page below the root is empty"));
         }
@@ -146,7 +205,7 @@ impl<'db> TableCursor<'db> {
     ///
     /// Each turn of the loop does one of three things. It stops on a row, goes
     /// down to a child, or goes up because the current page has nothing left.
-    fn settle(&mut self, previous: Option<i64>) -> Result<bool> {
+    fn settle(&mut self, pager: &Pager, previous: Option<i64>) -> Result<bool> {
         while let Some(level) = self.path.last() {
             if level.position == level.node.positions() {
                 self.path.pop();
@@ -154,7 +213,7 @@ impl<'db> TableCursor<'db> {
                     parent.position += 1;
                 }
             } else if let Some(child) = level.node.child(level.position)? {
-                self.descend(child)?;
+                self.descend(pager, child)?;
             } else {
                 let rowid = level.node.rowid(level.position)?;
                 // A damaged file can send us to the same page again. The rowids

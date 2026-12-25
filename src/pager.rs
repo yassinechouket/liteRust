@@ -59,6 +59,20 @@ pub struct Pager {
     /// The header and the page count after the last commit, or `None` for a new database.
     committed: Option<(DatabaseHeader, u64)>,
     side_file: Option<SideFile>,
+    /// True if the operating system does not let us write to the file.
+    is_read_only: bool,
+    commit_state: CommitState,
+}
+
+/// What we know about the content of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitState {
+    /// The file has all pages of the last commit.
+    Complete,
+    /// A commit failed. The cache still has all of its pages, so it can run again.
+    Failed,
+    /// The pages of a failed commit are forgotten. Nobody knows what is in the file.
+    Lost,
 }
 
 #[derive(Debug)]
@@ -69,12 +83,24 @@ struct State {
 }
 
 impl Pager {
-    /// Opens a database file for reading, and looks for files beside it.
+    /// Opens a database file, and looks for files beside it.
     ///
-    /// The file is read-only, so a commit of changes fails.
+    /// Without the permission to write, the file can still be read. Changes are then an error.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = fs::File::open(path)?;
-        Self::with_side_file(Box::new(file), find_side_file(path)?)
+        let (file, is_read_only) = match fs::File::options().read(true).write(true).open(path) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                (fs::File::open(path)?, true)
+            }
+            file => (file?, false),
+        };
+        let mut pager = Self::with_side_file(Box::new(file), find_side_file(path)?)?;
+        pager.is_read_only = is_read_only;
+        Ok(pager)
     }
 
     /// Reads a database from any kind of file.
@@ -169,6 +195,8 @@ impl Pager {
             page_count,
             committed: None,
             side_file,
+            is_read_only: false,
+            commit_state: CommitState::Complete,
         }
     }
 
@@ -203,7 +231,15 @@ impl Pager {
     }
 
     /// Returns a page from the cache, or reads it from the file.
+    ///
+    /// # Errors
+    ///
+    /// After a failed commit and a [`rollback`](Self::rollback), every call fails.
     pub fn read_page(&self, number: PageNo) -> Result<Page> {
+        if self.commit_state == CommitState::Lost {
+            let message = "an earlier commit failed, so the database must be opened again";
+            return Err(Error::Invalid(message.to_owned()));
+        }
         if u64::from(number.get()) > self.page_count {
             return Err(Error::Corrupt("a page number is past the end of the file"));
         }
@@ -253,6 +289,7 @@ impl Pager {
         header.sqlite_version = header::SQLITE_VERSION;
         header.write(self.change_page(PageNo::FIRST)?);
 
+        self.commit_state = CommitState::Failed; // until the end of this function
         let file_len = self.page_count * u64::from(header.page_size.get());
         let State { file, cache, .. } = self.state.get_mut();
         // Free pages and reserved space are not written, so the file may need to grow.
@@ -264,6 +301,7 @@ impl Pager {
         }
         file.sync()?;
         cache.mark_unchanged();
+        self.commit_state = CommitState::Complete;
         self.committed = Some((header.clone(), self.page_count));
         self.header = header;
         Ok(())
@@ -272,8 +310,12 @@ impl Pager {
     /// Forgets all changes since the last commit.
     ///
     /// This cannot undo a commit that failed, because the file may already have a part of
-    /// the changes.
+    /// the changes. The pager then refuses all further work. With the old page count, it could
+    /// use a page twice and damage a file that is still good.
     pub fn rollback(&mut self) {
+        if self.commit_state == CommitState::Failed {
+            self.commit_state = CommitState::Lost;
+        }
         self.state.get_mut().cache.forget_changes();
         match self.committed.clone() {
             Some((header, page_count)) => {
@@ -284,13 +326,30 @@ impl Pager {
         }
     }
 
-    fn check_writable(&self) -> Result<()> {
-        let reason = if self.header.read_only {
+    /// Notes that the list of tables has changed, so that other programs read it again.
+    pub(crate) fn mark_schema_changed(&mut self) -> Result<()> {
+        self.check_writable()?;
+        self.header.schema_cookie = self.header.schema_cookie.wrapping_add(1);
+        if self.header.schema_format == 0 {
+            // The database had no table until now.
+            self.header.schema_format = header::MAX_SCHEMA_FORMAT;
+        }
+        Ok(())
+    }
+
+    /// Returns an error if a change could damage this file.
+    pub(crate) fn check_writable(&self) -> Result<()> {
+        let reason = if self.is_read_only {
+            "changing a file without the permission to write"
+        } else if self.header.read_only {
             "a newer version of SQLite allows only reading this file"
         } else if self.header.journal_mode == JournalMode::Wal || self.side_file.is_some() {
             "changing a database that uses a -wal or -journal file"
         } else if self.header.auto_vacuum != AutoVacuum::None {
             "changing a database that shrinks by itself (auto_vacuum)"
+        } else if !matches!(self.header.schema_format, 0 | header::MAX_SCHEMA_FORMAT) {
+            // Records need the types for 0 and 1, which use no bytes.
+            "changing a database with an old schema format"
         } else {
             return Ok(());
         };

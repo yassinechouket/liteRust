@@ -1,7 +1,7 @@
 //! A program that is not finished yet.
 
 use crate::Value;
-use crate::vdbe::{Address, Insn, Program, Reg};
+use crate::vdbe::{Address, CursorId, Insn, Program, Reg};
 
 /// A place in the program that a jump can use before the place is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,11 +14,12 @@ impl Label {
     }
 }
 
-/// Collects instructions, and gives out registers and labels.
+/// Collects instructions, and gives out registers, cursors, and labels.
 #[derive(Debug, Default)]
 pub(super) struct Builder {
     code: Vec<Insn>,
     register_count: usize,
+    cursor_count: usize,
     /// The address of each label, once it has one.
     labels: Vec<Option<Address>>,
 }
@@ -43,6 +44,12 @@ impl Builder {
         let first = self.register_count;
         self.register_count += count;
         first
+    }
+
+    /// Returns the number of the next cursor. The program must open the cursors in this order.
+    pub(super) fn cursor(&mut self) -> CursorId {
+        self.cursor_count += 1;
+        self.cursor_count - 1
     }
 
     pub(super) fn label(&mut self) -> Label {

@@ -5,12 +5,12 @@ use super::operator::{Arithmetic, Comparison};
 use super::pattern::PatternKind;
 use crate::Value;
 use crate::format::page::PageNo;
-use crate::value::{Affinity, Collation};
+use crate::value::{Affinity, Collation, StrictType};
 
 /// The number of a register. A register holds one value.
 pub type Reg = usize;
 
-/// The number of a cursor. A cursor stands on one row of a table.
+/// The number of a cursor. A cursor stands on one row of a table or of a list.
 pub type CursorId = usize;
 
 /// The place of an instruction in the program.
@@ -26,10 +26,26 @@ pub type Address = usize;
 pub enum Insn {
     /// Opens a cursor for the table whose tree starts at `root`.
     OpenRead { cursor: CursorId, root: PageNo },
+    /// The same for a table that the program changes. It is an error if the file cannot change.
+    OpenWrite { cursor: CursorId, root: PageNo },
+    /// Opens a cursor for an empty list of rows in memory.
+    OpenList { cursor: CursorId },
+    /// Adds the values of `count` registers to the end of a list.
+    Append {
+        cursor: CursorId,
+        start: Reg,
+        count: usize,
+    },
     /// Moves to the first row, or jumps if the table has no rows.
     Rewind { cursor: CursorId, if_empty: Address },
     /// Moves to the next row and jumps, or goes on if there are no more rows.
     Next { cursor: CursorId, if_more: Address },
+    /// Moves to the row with this rowid, or jumps if there is none.
+    SeekRowid {
+        cursor: CursorId,
+        rowid: Reg,
+        if_missing: Address,
+    },
     /// Reads a column of the current row.
     Column {
         cursor: CursorId,
@@ -45,6 +61,8 @@ pub enum Insn {
 
     /// Stores a fixed value.
     Load { value: Value, dest: Reg },
+    /// Stores the value of another register.
+    Copy { from: Reg, dest: Reg },
     /// Calculates, for example `dest = left + right`.
     Arithmetic {
         op: Arithmetic,
@@ -112,6 +130,47 @@ pub enum Insn {
     CountRow { counter: Reg, if_done: Address },
     /// Pauses the machine and hands out the values of `count` registers as one row.
     ResultRow { start: Reg, count: usize },
+
+    /// Finds a rowid for a new row, which is usually the largest one plus 1.
+    NewRowid { cursor: CursorId, dest: Reg },
+    /// Converts the values of a new row to the types that their columns prefer.
+    ApplyAffinity {
+        start: Reg,
+        affinities: Vec<Affinity>,
+    },
+    /// Ends the program with an error if a column of a `STRICT` table cannot hold the value.
+    CheckType {
+        reg: Reg,
+        strict_type: StrictType,
+        /// The names of the table and the column, for the error.
+        column: String,
+    },
+    /// Turns 5.0 into the integer 5 to save space. `RealAffinity` is the opposite.
+    ShrinkReal { reg: Reg },
+    /// Stores the values of `count` registers as a row. A row with the same rowid is replaced.
+    Insert {
+        cursor: CursorId,
+        rowid: Reg,
+        start: Reg,
+        count: usize,
+    },
+    /// Deletes the row with this rowid, if there is one.
+    Delete {
+        cursor: CursorId,
+        rowid: Reg,
+        /// False if the row only moves to another rowid, so nobody counts it twice.
+        is_counted: bool,
+    },
+    /// Creates an empty tree for a table, and stores the number of its root page.
+    CreateTree { dest: Reg },
+    /// Notes that the list of tables has changed.
+    ChangeSchema,
+    /// Ends the program with an error, because a row breaks a rule.
+    Fail {
+        message: String,
+        /// Whether the rows that are already changed stay. This is `OR FAIL`.
+        keep_changes: bool,
+    },
     /// Ends the program.
     Halt,
 }
@@ -132,6 +191,9 @@ impl Insn {
             | Self::Goto { target }
             | Self::JumpIf { target, .. }
             | Self::JumpIfNotNull { target, .. }
+            | Self::SeekRowid {
+                if_missing: target, ..
+            }
             | Self::JumpIfCompare { target, .. }
             | Self::SkipRow { target, .. } => Some(target),
             _ => None,
@@ -150,6 +212,19 @@ impl Insn {
                 "OpenRead",
                 format!("cursor {cursor} = table at page {}", root.get()),
             ),
+            Self::OpenWrite { cursor, root } => (
+                "OpenWrite",
+                format!("cursor {cursor} = table at page {}", root.get()),
+            ),
+            Self::OpenList { cursor } => ("OpenList", format!("cursor {cursor} = empty list")),
+            Self::Append {
+                cursor,
+                start,
+                count,
+            } => (
+                "Append",
+                format!("cursor {cursor} += {}", registers(*start, *count)),
+            ),
             Self::Rewind { cursor, if_empty } => (
                 "Rewind",
                 format!("cursor {cursor} to the first row, if empty goto {if_empty}"),
@@ -157,6 +232,14 @@ impl Insn {
             Self::Next { cursor, if_more } => (
                 "Next",
                 format!("cursor {cursor} to the next row, if found goto {if_more}"),
+            ),
+            Self::SeekRowid {
+                cursor,
+                rowid,
+                if_missing,
+            } => (
+                "SeekRowid",
+                format!("cursor {cursor} to rowid r{rowid}, if missing goto {if_missing}"),
             ),
             Self::Column {
                 cursor,
@@ -170,6 +253,7 @@ impl Insn {
             Self::Rowid { cursor, dest } => ("Rowid", format!("r{dest} = cursor {cursor} rowid")),
             Self::RealAffinity { reg } => ("RealAffinity", format!("r{reg} = real(r{reg})")),
             Self::Load { value, dest } => ("Load", format!("r{dest} = {value}")),
+            Self::Copy { from, dest } => ("Copy", format!("r{dest} = r{from}")),
             Self::Arithmetic {
                 op,
                 left,
@@ -241,16 +325,55 @@ impl Insn {
                 "CountRow",
                 format!("r{counter} -= 1, if r{counter} = 0 goto {if_done}"),
             ),
-            Self::ResultRow { start, count } => {
-                let last = start + count - 1;
-                let text = if *count == 1 {
-                    format!("r{start}")
-                } else {
-                    format!("r{start} to r{last}")
-                };
-                ("ResultRow", text)
+            Self::ResultRow { start, count } => ("ResultRow", registers(*start, *count)),
+            Self::NewRowid { cursor, dest } => (
+                "NewRowid",
+                format!("r{dest} = new rowid for cursor {cursor}"),
+            ),
+            Self::ApplyAffinity { start, affinities } => {
+                let names: Vec<_> = affinities.iter().map(|a| format!("{a:?}")).collect();
+                let registers = registers(*start, affinities.len());
+                (
+                    "ApplyAffinity",
+                    format!("{registers} as {}", names.join(", ")),
+                )
             }
+            Self::CheckType {
+                reg, strict_type, ..
+            } => (
+                "CheckType",
+                format!("r{reg} must be {}", strict_type.name()),
+            ),
+            Self::ShrinkReal { reg } => {
+                ("ShrinkReal", format!("r{reg} = integer(r{reg}) if equal"))
+            }
+            Self::Insert {
+                cursor,
+                rowid,
+                start,
+                count,
+            } => (
+                "Insert",
+                format!(
+                    "cursor {cursor} rowid r{rowid} = {}",
+                    registers(*start, *count)
+                ),
+            ),
+            Self::Delete { cursor, rowid, .. } => {
+                ("Delete", format!("cursor {cursor} rowid r{rowid}"))
+            }
+            Self::CreateTree { dest } => ("CreateTree", format!("r{dest} = page of a new tree")),
+            Self::ChangeSchema => ("ChangeSchema", String::new()),
+            Self::Fail { message, .. } => ("Fail", message.clone()),
             Self::Halt => ("Halt", String::new()),
         }
+    }
+}
+
+fn registers(start: Reg, count: usize) -> String {
+    match count {
+        0 => "nothing".to_owned(),
+        1 => format!("r{start}"),
+        _ => format!("r{start} to r{}", start + count - 1),
     }
 }

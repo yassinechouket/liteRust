@@ -267,6 +267,8 @@ fn refuses_changes_that_it_could_do_wrong() {
         ),
         ("wal", format!("PRAGMA journal_mode = WAL; {table}")),
         ("newer", table.to_owned()),
+        ("old_format", table.to_owned()),
+        ("read_only", table.to_owned()),
         ("journal", table.to_owned()),
     ];
     for (name, sql) in cases {
@@ -276,9 +278,20 @@ fn refuses_changes_that_it_could_do_wrong() {
             file[18] = 3; // a write version that does not exist yet
             db.write(&file);
         }
+        if name == "old_format" {
+            let mut file = db.read();
+            file[47] = 3; // the schema format
+            db.write(&file);
+        }
         if name == "journal" {
             fs::write(db.journal_path(), "data").unwrap();
         }
+        let set_read_only = |read_only| {
+            let mut permissions = fs::metadata(db.path()).unwrap().permissions();
+            permissions.set_readonly(read_only);
+            fs::set_permissions(db.path(), permissions).unwrap();
+        };
+        set_read_only(name == "read_only");
         let mut pager = Pager::open(db.path()).unwrap();
         pager.read_page(number(2)).unwrap();
         let results = [
@@ -292,6 +305,7 @@ fn refuses_changes_that_it_could_do_wrong() {
                 "{name}: {result:?}"
             );
         }
+        set_read_only(false); // so that the test can delete it
     }
 }
 

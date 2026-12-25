@@ -1,6 +1,7 @@
 //! Tests that compare liteRust with real SQLite and run the real program.
 
 mod btree;
+mod change;
 mod cli;
 mod database;
 mod header;
