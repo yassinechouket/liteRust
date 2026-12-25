@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 3 are finished. The modules `format`, `btree`, `pager`, and `io` exist today. The B-tree can only read, and a commit is not safe against a crash until step 8.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 4 are finished. The modules `format`, `btree`, `pager`, and `io` exist today. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
 
 ## Layers
 
@@ -59,7 +59,9 @@ A layer is useful when the layer above it can forget something.
 | `vdbe` | How a cursor moves. It sees registers and jumps |
 | `compile` | How SQL was written. It sees a tree |
 
-The pager has two parts of its own. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages.
+The B-tree has two parts of its own. `btree::write` changes rows, and `btree::balance` splits and merges pages. After an error, they call `Pager::rollback`, so a half-finished split is never committed.
+
+The pager also has two parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages.
 
 The pager boundary matters most. In step 3, `commit` writes changed pages into the database file. In step 8, `commit` writes them into the log. The B-tree code does not change.
 

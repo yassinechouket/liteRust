@@ -39,8 +39,8 @@ cargo test
 | 1 | [Bytes on disk](docs/lessons/01-bytes-on-disk.md) | Done |
 | 2 | [Read a B-tree](docs/lessons/02-read-a-b-tree.md) | Done |
 | 3 | [The pager](docs/lessons/03-the-pager.md) | Done |
-| 4 | Write a B-tree | Next |
-| 5 | Parse SQL | |
+| 4 | [Write a B-tree](docs/lessons/04-write-a-b-tree.md) | Done |
+| 5 | Parse SQL | Next |
 | 6 | The bytecode machine | |
 | 7 | Change data with SQL | |
 | 8 | Transactions and recovery | |
