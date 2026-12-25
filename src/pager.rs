@@ -14,7 +14,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use crate::format::header::{self, AutoVacuum, DatabaseHeader, JournalMode, PageSize};
-use crate::format::page::{PageHeader, PageNo};
+use crate::format::page::{self, PageKind, PageNo};
 use crate::io::File;
 use crate::{Error, Result};
 use cache::PageCache;
@@ -56,6 +56,8 @@ pub struct Pager {
     state: RefCell<State>,
     header: DatabaseHeader,
     page_count: u64,
+    /// The header and the page count after the last commit, or `None` for a new database.
+    committed: Option<(DatabaseHeader, u64)>,
     side_file: Option<SideFile>,
 }
 
@@ -110,9 +112,15 @@ impl Pager {
             ));
         }
         let mut pager = Self::from_parts(file, DatabaseHeader::new(page_size), 1, None);
-        let root = pager.insert_new_page(PageNo::FIRST);
-        PageHeader::init_table_leaf(PageNo::FIRST, root);
+        pager.start_new_database();
         Ok(pager)
+    }
+
+    fn start_new_database(&mut self) {
+        self.header = DatabaseHeader::new(self.header.page_size);
+        self.page_count = 1;
+        let root = self.insert_new_page(PageNo::FIRST);
+        page::write(PageNo::FIRST, root, PageKind::TableLeaf, &[]);
     }
 
     fn with_side_file(mut file: Box<dyn File>, side_file: Option<SideFile>) -> Result<Self> {
@@ -138,7 +146,10 @@ impl Pager {
             ));
         }
         let page_count = header.pages_in_file(file_len);
-        Ok(Self::from_parts(file, header, page_count, side_file))
+        let committed = Some((header.clone(), page_count));
+        let mut pager = Self::from_parts(file, header, page_count, side_file);
+        pager.committed = committed;
+        Ok(pager)
     }
 
     fn from_parts(
@@ -156,6 +167,7 @@ impl Pager {
             }),
             header,
             page_count,
+            committed: None,
             side_file,
         }
     }
@@ -168,6 +180,11 @@ impl Pager {
     /// Returns the number of pages in the database.
     pub fn page_count(&self) -> u64 {
         self.page_count
+    }
+
+    /// Returns the number of bytes on each page, without the reserved space.
+    pub(crate) fn page_len(&self) -> usize {
+        self.header.page_size.get() as usize - usize::from(self.header.reserved_space)
     }
 
     /// Returns the file beside the database that holds a part of its state, if any.
@@ -247,8 +264,24 @@ impl Pager {
         }
         file.sync()?;
         cache.mark_unchanged();
+        self.committed = Some((header.clone(), self.page_count));
         self.header = header;
         Ok(())
+    }
+
+    /// Forgets all changes since the last commit.
+    ///
+    /// This cannot undo a commit that failed, because the file may already have a part of
+    /// the changes.
+    pub fn rollback(&mut self) {
+        self.state.get_mut().cache.forget_changes();
+        match self.committed.clone() {
+            Some((header, page_count)) => {
+                self.header = header;
+                self.page_count = page_count;
+            }
+            None => self.start_new_database(),
+        }
     }
 
     fn check_writable(&self) -> Result<()> {
@@ -273,8 +306,7 @@ impl Pager {
     }
 
     fn empty_page(&self) -> Page {
-        let usable_size = self.header.page_size.get() - u32::from(self.header.reserved_space);
-        vec![0; usable_size as usize].into()
+        vec![0; self.page_len()].into()
     }
 }
 

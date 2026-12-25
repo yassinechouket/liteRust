@@ -1,4 +1,11 @@
-//! Page numbers and the header at the start of every B-tree page.
+//! Page numbers, and the layout of a B-tree page.
+//!
+//! ```text
+//! | header | pointers ---> |      gap      | <--- cells |
+//! ```
+//!
+//! There is one 2-byte pointer for each cell. The pointers are sorted by key, and the
+//! cells are in any order.
 
 use std::num::NonZeroU32;
 
@@ -50,9 +57,34 @@ impl PageKind {
     pub fn is_table(self) -> bool {
         matches!(self, Self::TableLeaf | Self::TableInterior { .. })
     }
+
+    fn right_child(self) -> Option<PageNo> {
+        match self {
+            Self::TableLeaf | Self::IndexLeaf => None,
+            Self::TableInterior { right_child } | Self::IndexInterior { right_child } => {
+                Some(right_child)
+            }
+        }
+    }
+
+    fn header_len(self) -> usize {
+        if self.right_child().is_some() { 12 } else { 8 }
+    }
+
+    fn type_byte(self) -> u8 {
+        match self {
+            Self::TableLeaf => TABLE_LEAF,
+            Self::IndexLeaf => INDEX_LEAF,
+            Self::TableInterior { .. } => TABLE_INTERIOR,
+            Self::IndexInterior { .. } => INDEX_INTERIOR,
+        }
+    }
 }
 
 const TABLE_LEAF: u8 = 0x0d;
+const INDEX_LEAF: u8 = 0x0a;
+const TABLE_INTERIOR: u8 = 0x05;
+const INDEX_INTERIOR: u8 = 0x02;
 
 /// The header of a B-tree page. It uses 8 bytes on a leaf and 12 on an interior page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +108,7 @@ impl PageHeader {
     pub fn parse(number: PageNo, page: &[u8]) -> Result<Self> {
         const TOO_SHORT: Error = Error::Corrupt("page is too short for its header");
 
-        let start = Self::start(number);
+        let start = header_start(number);
         let bytes = page.get(start..).ok_or(TOO_SHORT)?;
 
         let &[
@@ -97,21 +129,15 @@ impl PageHeader {
             PageNo::new(u32::from_be_bytes(*number))
                 .ok_or(Error::Corrupt("interior page has no right child"))
         };
-        let (kind, header_len) = match kind {
-            TABLE_LEAF => (PageKind::TableLeaf, 8),
-            0x0a => (PageKind::IndexLeaf, 8),
-            0x05 => (
-                PageKind::TableInterior {
-                    right_child: right_child()?,
-                },
-                12,
-            ),
-            0x02 => (
-                PageKind::IndexInterior {
-                    right_child: right_child()?,
-                },
-                12,
-            ),
+        let kind = match kind {
+            TABLE_LEAF => PageKind::TableLeaf,
+            INDEX_LEAF => PageKind::IndexLeaf,
+            TABLE_INTERIOR => PageKind::TableInterior {
+                right_child: right_child()?,
+            },
+            INDEX_INTERIOR => PageKind::IndexInterior {
+                right_child: right_child()?,
+            },
             _ => return Err(Error::Corrupt("unknown page type")),
         };
         if number == PageNo::FIRST && !kind.is_table() {
@@ -125,7 +151,7 @@ impl PageHeader {
             offset => u32::from(offset),
         };
 
-        let cell_pointers_start = start + header_len;
+        let cell_pointers_start = start + kind.header_len();
         let cell_pointers_end = cell_pointers_start + 2 * usize::from(cell_count);
         if cell_pointers_end > content_start as usize || content_start as usize > page.len() {
             return Err(Error::Corrupt(
@@ -143,29 +169,95 @@ impl PageHeader {
         })
     }
 
-    /// Turns a page of zeros into a table leaf without cells.
-    pub fn init_table_leaf(number: PageNo, page: &mut [u8]) {
-        let start = Self::start(number);
-        // The cells will grow from the end of the page towards its start.
-        let content_start = u16::try_from(page.len()).unwrap_or(0); // 0 means 65,536
-        page[start] = TABLE_LEAF;
-        page[start + 5..start + 7].copy_from_slice(&content_start.to_be_bytes());
-    }
-
-    /// Returns the offset of the header. The database header comes first on page 1.
-    fn start(number: PageNo) -> usize {
-        if number == PageNo::FIRST {
-            header::LEN
-        } else {
-            0
-        }
-    }
-
     /// Returns the size of the gap between the cell pointers and the cells.
     pub fn gap(&self) -> usize {
         let cell_pointers_end = self.cell_pointers_start + 2 * usize::from(self.cell_count);
         self.content_start as usize - cell_pointers_end
     }
+}
+
+/// Returns the offset of the page header. The database header comes first on page 1.
+fn header_start(number: PageNo) -> usize {
+    if number == PageNo::FIRST {
+        header::LEN
+    } else {
+        0
+    }
+}
+
+/// Returns how many bytes a page has for cells and their pointers.
+pub fn capacity(number: PageNo, kind: PageKind, page_len: usize) -> usize {
+    page_len - header_start(number) - kind.header_len()
+}
+
+/// Returns how many bytes a cell needs, together with its pointer.
+pub fn space_for(cell: &[u8]) -> usize {
+    cell.len() + 2
+}
+
+/// Replaces everything on a page. The cells must fit.
+///
+/// The cells are stored without gaps, so this also defragments the page.
+pub fn write(number: PageNo, page: &mut [u8], kind: PageKind, cells: &[Vec<u8>]) {
+    let start = header_start(number);
+    let mut pointer = start + kind.header_len();
+    if let Some(right_child) = kind.right_child() {
+        write_u32(page, start + 8, right_child.get());
+    }
+    // The pointers grow from the start of the page, and the cells from its end.
+    let mut content_start = page.len();
+    for cell in cells {
+        content_start -= cell.len();
+        page[content_start..content_start + cell.len()].copy_from_slice(cell);
+        write_u16(page, pointer, content_start);
+        pointer += 2;
+    }
+    page[start] = kind.type_byte();
+    write_u16(page, start + 1, 0); // no free blocks
+    write_u16(page, start + 3, cells.len());
+    write_u16(page, start + 5, content_start);
+    page[start + 7] = 0; // no fragments
+}
+
+/// Adds one cell in the gap between the pointers and the cells.
+///
+/// Only the pointers after `index` move. The other cells stay where they are.
+///
+/// # Errors
+///
+/// Returns [`Error::Corrupt`] if the cell does not fit, or if `index` is too large.
+pub fn insert_cell(number: PageNo, page: &mut [u8], index: usize, cell: &[u8]) -> Result<()> {
+    let header = PageHeader::parse(number, page)?;
+    if space_for(cell) > header.gap() || index > header.cell_count.into() {
+        return Err(Error::Corrupt("a page changed during an insert"));
+    }
+    let content_start = header.content_start as usize - cell.len();
+    page[content_start..content_start + cell.len()].copy_from_slice(cell);
+
+    let count = usize::from(header.cell_count);
+    let pointer = header.cell_pointers_start + 2 * index;
+    let pointers_end = header.cell_pointers_start + 2 * count;
+    page.copy_within(pointer..pointers_end, pointer + 2);
+    write_u16(page, pointer, content_start);
+
+    let start = header_start(number);
+    write_u16(page, start + 3, count + 1);
+    write_u16(page, start + 5, content_start);
+    Ok(())
+}
+
+/// Writes a 2-byte offset or count. The format stores 65,536 as 0.
+fn write_u16(page: &mut [u8], at: usize, value: usize) {
+    let value = u16::try_from(value).unwrap_or(0);
+    page[at..at + 2].copy_from_slice(&value.to_be_bytes());
+}
+
+pub(crate) fn read_u32(page: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+}
+
+pub(crate) fn write_u32(page: &mut [u8], at: usize, value: u32) {
+    page[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }
 
 #[cfg(test)]

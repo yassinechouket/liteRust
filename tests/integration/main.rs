@@ -8,3 +8,4 @@ mod page;
 mod pager;
 mod record;
 mod support;
+mod write;

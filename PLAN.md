@@ -9,11 +9,11 @@ liteRust reads and writes the real SQLite file format. That choice gives every s
 1. Build one layer.
 2. Write its lesson in `docs/lessons/`.
 3. Test it. Every step from step 1 onward has unit tests, a comparison against real SQLite, and a run of the actual program.
-4. Commit it on the `developer` branch, push that branch, and open a pull request to `main`.
+4. Commit it on a branch of its own, such as `step-04-btree-writer`, and open a pull request into the branch of the step before.
 5. Stop and wait. The next step starts after the pull request is reviewed and permission is given.
 6. After the merge, tag the step as `step-NN`.
 
-Steps 0 and 1 went directly to `main`, before this rule existed.
+Steps 0 and 1 went directly to `main`, before this rule existed. Step 2 is on the branch `developer`.
 
 The tags let you study one step at a time. For example, `git diff step-03 step-04` shows everything that step 4 added.
 
@@ -70,6 +70,7 @@ The project has three parts. You can stop after any step and still have somethin
 - **Build.** Cell insertion, page splits, a growing root, deletion, and page merges.
 - **Algorithms.** B-tree balancing across sibling pages. Page defragmentation.
 - **Done when.** Thousands of random inserts and deletes give the same content as Rust's `BTreeMap`, and `PRAGMA integrity_check` returns `ok`. A failing test prints its random seed, so that you can repeat it.
+- **Limits.** Only table trees can change. Index trees follow in step 9. There is no shortcut for appends, so a table with growing rowids needs about 13% more leaves than in SQLite.
 
 ### Step 5. Parse SQL
 

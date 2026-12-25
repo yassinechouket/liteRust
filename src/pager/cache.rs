@@ -118,6 +118,11 @@ impl PageCache {
         }
     }
 
+    /// Forgets all changed pages, so that the next read gets them from the file.
+    pub(super) fn forget_changes(&mut self) {
+        self.changed.clear();
+    }
+
     pub(super) fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity;
     }

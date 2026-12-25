@@ -14,8 +14,13 @@ use crate::{Error, Result};
 
 const CUT_SHORT: Error = Error::Corrupt("a cell is cut short");
 
-/// The longest record that SQLite allows, in bytes.
+/// The longest record that the format allows, in bytes.
 const MAX_RECORD_LEN: u64 = 0x7fff_ffff;
+
+/// The smallest space that a cell uses, in bytes.
+///
+/// When SQLite deletes a cell, it writes 4 bytes about the free space into the gap.
+pub const MIN_LEN: usize = 4;
 
 /// A cell of a table leaf, which holds one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,11 +33,14 @@ pub struct LeafCell<'page> {
     pub local: &'page [u8],
     /// The page where the record continues.
     pub first_overflow_page: Option<PageNo>,
+    /// The number of bytes that the cell uses on the page.
+    pub size: usize,
 }
 
 impl<'page> LeafCell<'page> {
     /// Parses the cell at the start of `bytes`, which ends where the page ends.
     pub fn parse(bytes: &'page [u8], usable_size: usize) -> Result<Self> {
+        let whole = bytes;
         let (record_len, used) = varint::read(bytes).ok_or(CUT_SHORT)?;
         let bytes = &bytes[used..];
         let (rowid, used) = varint::read(bytes).ok_or(CUT_SHORT)?;
@@ -41,21 +49,23 @@ impl<'page> LeafCell<'page> {
         let record_len = Some(record_len)
             .filter(|&len| len <= MAX_RECORD_LEN)
             .and_then(|len| usize::try_from(len).ok())
-            .ok_or(Error::Corrupt("a record is longer than SQLite allows"))?;
+            .ok_or(Error::Corrupt("a record is longer than the format allows"))?;
         let (local, rest) = bytes
             .split_at_checked(local_len(record_len, usable_size))
             .ok_or(CUT_SHORT)?;
-        let first_overflow_page = if local.len() < record_len {
-            Some(read_page_no(rest)?)
-        } else {
-            None
-        };
+        let mut size = whole.len() - rest.len();
+        let mut first_overflow_page = None;
+        if local.len() < record_len {
+            first_overflow_page = Some(read_page_no(rest)?);
+            size += 4;
+        }
 
         Ok(Self {
             rowid: rowid.cast_signed(),
             record_len,
             local,
             first_overflow_page,
+            size: size.max(MIN_LEN),
         })
     }
 }
@@ -67,17 +77,41 @@ pub struct InteriorCell {
     pub left_child: PageNo,
     /// The largest rowid that `left_child` may hold. The row itself may be deleted.
     pub rowid: i64,
+    /// The number of bytes that the cell uses on the page.
+    pub size: usize,
 }
 
 impl InteriorCell {
+    /// Creates a cell with a rowid in the shortest form.
+    pub fn new(left_child: PageNo, rowid: i64) -> Self {
+        Self {
+            left_child,
+            rowid,
+            size: 4 + varint::len(rowid.cast_unsigned()),
+        }
+    }
+
     /// Parses the cell at the start of `bytes`.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let left_child = read_page_no(bytes)?;
-        let (rowid, _) = varint::read(&bytes[4..]).ok_or(CUT_SHORT)?;
+        let (rowid, used) = varint::read(&bytes[4..]).ok_or(CUT_SHORT)?;
         Ok(Self {
             left_child,
             rowid: rowid.cast_signed(),
+            size: 4 + used,
         })
+    }
+
+    /// Returns the bytes to store on a page.
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut bytes = self.left_child.get().to_be_bytes().to_vec();
+        varint::write(self.rowid.cast_unsigned(), &mut bytes);
+        bytes
+    }
+
+    /// Changes the child in the bytes of a cell.
+    pub(crate) fn set_left_child(cell: &mut [u8], child: PageNo) {
+        cell[..4].copy_from_slice(&child.get().to_be_bytes());
     }
 }
 
@@ -141,7 +175,7 @@ mod tests {
         too_long.resize(512, 1);
         assert!(matches!(
             LeafCell::parse(&too_long, 512),
-            Err(Error::Corrupt("a record is longer than SQLite allows"))
+            Err(Error::Corrupt("a record is longer than the format allows"))
         ));
         assert!(LeafCell::parse(&[], 512).is_err());
         assert!(LeafCell::parse(&[5], 512).is_err());
