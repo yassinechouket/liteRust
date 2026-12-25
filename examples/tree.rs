@@ -15,7 +15,7 @@ use literust::format::cell::{InteriorCell, LeafCell};
 use literust::format::header::PageSize;
 use literust::format::page::{PageHeader, PageKind, PageNo};
 use literust::format::record;
-use literust::io::MemoryFile;
+use literust::io::MemoryDisk;
 use literust::pager::Pager;
 use literust::{Result, Value, btree};
 
@@ -32,7 +32,7 @@ fn main() -> Result<()> {
 
 fn new_pager(page_size: u32) -> Result<Pager> {
     let page_size = PageSize::new(page_size).expect("a power of two");
-    Pager::create(Box::new(MemoryFile::default()), page_size)
+    Pager::create(Box::new(MemoryDisk::default()), page_size)
 }
 
 /// Adds and deletes rows, and prints the tree when its pages change.

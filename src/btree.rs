@@ -16,7 +16,7 @@ pub use write::{create, delete, insert};
 
 use crate::format::cell::{InteriorCell, LeafCell};
 use crate::format::page::{PageHeader, PageKind, PageNo};
-use crate::pager::{Page, Pager};
+use crate::pager::{Page, Pager, Snapshot};
 use crate::{Error, Result};
 
 /// The deepest tree that we follow, as in SQLite and Turso.
@@ -34,6 +34,8 @@ const MAX_DEPTH: usize = 20;
 pub struct TableCursor<'db> {
     pager: &'db Pager,
     position: Position,
+    /// Keeps the pages of the table as they are while the cursor exists.
+    _snapshot: Option<Snapshot<'db>>,
 }
 
 /// A place in a table tree, which is a cursor without its pager.
@@ -58,10 +60,22 @@ struct Level {
 
 impl<'db> TableCursor<'db> {
     /// Creates a cursor for the table whose tree starts at `root`.
+    ///
+    /// The caller needs a [`Snapshot`] if other connections can change the table.
     pub fn new(pager: &'db Pager, root: PageNo) -> Self {
         Self {
             pager,
             position: Position::new(root),
+            _snapshot: None,
+        }
+    }
+
+    /// Creates a cursor that keeps its snapshot.
+    pub(crate) fn with_snapshot(snapshot: Snapshot<'db>, root: PageNo) -> Self {
+        Self {
+            pager: snapshot.pager(),
+            position: Position::new(root),
+            _snapshot: Some(snapshot),
         }
     }
 

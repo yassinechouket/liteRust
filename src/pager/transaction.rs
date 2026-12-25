@@ -1,0 +1,498 @@
+//! Transactions: who may read and write, and how changes reach the disk.
+//!
+//! Two locks are enough for many readers and one writer at the same time:
+//!
+//! ```text
+//!              database file        -shm file
+//! reader       shared lock
+//! writer       shared lock          exclusive lock
+//! checkpoint   exclusive lock       exclusive lock
+//! ```
+//!
+//! A writer only adds frames at the end of the log, so it does not disturb any reader. A
+//! checkpoint changes the database file itself, so it needs the file for itself.
+
+use std::collections::HashMap;
+use std::mem;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::{Condition, Pager, State, has_hot_journal};
+use crate::format::header::{self, DatabaseHeader, JournalMode};
+use crate::format::page::PageNo;
+use crate::io::{File, FileName, Lock};
+use crate::{Error, Result};
+
+/// A commit starts a checkpoint when the log has this many frames. SQLite has the same default.
+const CHECKPOINT_FRAMES: u64 = 1000;
+
+/// How long a reader waits for a checkpoint of another connection.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What this connection may do now.
+#[derive(Debug)]
+pub(super) enum Access {
+    /// No transaction is open, and we have no lock.
+    None,
+    /// We have a snapshot, and a shared lock on the database keeps it valid.
+    Read,
+    /// We are also the only writer. This is the locked file.
+    Write(Box<dyn File>),
+}
+
+/// The parts of the database's state that are not in its pages.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Mark {
+    pub(super) header: DatabaseHeader,
+    pub(super) page_count: u64,
+}
+
+/// Keeps one state of the database readable for as long as it exists.
+///
+/// Every read of this connection then sees the same transaction, even if another connection
+/// commits a newer one.
+#[derive(Debug)]
+pub struct Snapshot<'a> {
+    pager: &'a Pager,
+}
+
+impl<'a> Snapshot<'a> {
+    /// Returns the pager that reads this state.
+    pub fn pager(&self) -> &'a Pager {
+        self.pager
+    }
+}
+
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pager.state.borrow_mut();
+        state.readers -= 1;
+        if state.readers == 0 && !state.in_transaction && matches!(state.access, Access::Read) {
+            state.release();
+        }
+    }
+}
+
+impl Pager {
+    /// Starts to read the newest state of the database.
+    ///
+    /// If this connection is already reading, or inside a transaction, it stays at its state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Locked`] if another connection blocks the database for a long time.
+    pub fn snapshot(&self) -> Result<Snapshot<'_>> {
+        self.open_snapshot()?;
+        self.state.borrow_mut().readers += 1;
+        Ok(Snapshot { pager: self })
+    }
+
+    /// Returns true if this connection stays at one state of the database for now.
+    pub(crate) fn has_snapshot(&self) -> bool {
+        !matches!(self.state.borrow().access, Access::None)
+    }
+
+    /// Lets a transaction choose its state again, if it has not changed anything.
+    pub(crate) fn end_snapshot(&mut self) {
+        let state = self.state.get_mut();
+        if matches!(state.access, Access::Read) {
+            state.release();
+        }
+    }
+
+    fn open_snapshot(&self) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        state.check_usable()?;
+        if !matches!(state.access, Access::None) {
+            return Ok(());
+        }
+        lock_for_reading(state.file.as_mut())?;
+        state.access = Access::Read;
+        let result = state.refresh_for_use();
+        if result.is_err() {
+            state.release();
+        }
+        self.set_mark(result?);
+        Ok(())
+    }
+
+    /// Reads the header when the database opens. An unfinished transaction is no error here.
+    pub(super) fn load_header(&self) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        lock_for_reading(state.file.as_mut())?;
+        let result = state.refresh();
+        state.release();
+        self.set_mark(result?);
+        Ok(())
+    }
+
+    /// Returns true between [`begin`](Self::begin) and the end of the transaction.
+    pub fn in_transaction(&self) -> bool {
+        self.state.borrow().in_transaction
+    }
+
+    /// Starts a transaction that lasts until [`commit`](Self::commit) or
+    /// [`rollback`](Self::rollback).
+    ///
+    /// The first read chooses the state that the transaction sees, and the first change makes
+    /// this connection the writer.
+    pub fn begin(&mut self) {
+        self.state.get_mut().in_transaction = true;
+    }
+
+    /// Becomes the only writer. Every change calls this, but only the first call has an effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Locked`] if there is another writer. The same happens if somebody has
+    /// committed since our snapshot. Our changes would otherwise undo theirs.
+    pub fn begin_write(&mut self) -> Result<()> {
+        let had_snapshot = match self.state.get_mut().access {
+            Access::Write(_) => return Ok(()),
+            Access::Read => true,
+            Access::None => false,
+        };
+        // Get the lock before the snapshot, because then the snapshot is certainly the newest.
+        let mut lock = self.lock_for_writing()?;
+        let result = self.open_snapshot().and_then(|()| {
+            self.check_supports_changes()?;
+            self.state.get_mut().check_newest()
+        });
+        let state = self.state.get_mut();
+        match result {
+            Ok(()) => {
+                state.access = Access::Write(lock);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = lock.unlock(); // closing the file does the same
+                if !had_snapshot {
+                    state.release();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Locks the `-shm` file.
+    ///
+    /// SQLite has its own locks inside this file. On Windows, they exclude ours. On Unix, the
+    /// two kinds do not see each other, but SQLite deletes the file when it is done.
+    fn lock_for_writing(&mut self) -> Result<Box<dyn File>> {
+        let state = self.state.get_mut();
+        if state.file.is_read_only() {
+            return Err(Error::Unsupported(
+                "changing a file without the permission to write",
+            ));
+        }
+        let mut lock = state.disk.create(FileName::Lock)?;
+        if !lock.try_lock(Lock::Exclusive)? {
+            return Err(Error::Locked);
+        }
+        if lock.size()? > 0 {
+            return Err(Error::Unsupported(
+                "changing a database while SQLite uses it, or after a crash of SQLite",
+            ));
+        }
+        Ok(lock)
+    }
+
+    /// Saves all changes, and ends the transaction.
+    ///
+    /// The changed pages go into the log, and the database file stays as it is. When this
+    /// function returns, the changes survive a crash.
+    ///
+    /// # Errors
+    ///
+    /// After an error, nothing is saved, and the transaction is still open. You can call this
+    /// function again, or [`rollback`](Self::rollback).
+    ///
+    /// There is one exception. The error can come so late that the log already has the complete
+    /// transaction. If we then cannot remove it, the changes may be saved or not. Every later
+    /// call fails, and you must open the database again to find out.
+    pub fn commit(&mut self) -> Result<()> {
+        if !self.state.get_mut().cache.changed().is_empty() {
+            self.save_changes()?;
+        }
+        let state = self.state.get_mut();
+        state.end_transaction();
+        if state.wal.frames() >= CHECKPOINT_FRAMES {
+            // The commit is already safe. After an error, the next commit tries again.
+            let _ = self.checkpoint();
+        }
+        Ok(())
+    }
+
+    fn save_changes(&mut self) -> Result<()> {
+        let mut header = self.header.get();
+        let page_count = u32::try_from(self.page_count.get()).expect("the freelist checks this");
+        header.change_counter = header.change_counter.wrapping_add(1);
+        header.page_count = Some(page_count);
+        header.sqlite_version = header::SQLITE_VERSION;
+        // SQLite then looks for the log, and also uses it for its own changes.
+        header.journal_mode = JournalMode::Wal;
+        header.write(self.change_page(PageNo::FIRST)?);
+
+        let state = self.state.get_mut();
+        state.append_to_log(&header, page_count)?;
+        state.cache.mark_unchanged();
+        let mark = Mark {
+            header,
+            page_count: page_count.into(),
+        };
+        state.committed = Some(mark);
+        state.has_committed = true;
+        self.set_mark(mark);
+        Ok(())
+    }
+
+    /// Forgets all changes since the last commit, and ends the transaction.
+    pub fn rollback(&mut self) {
+        let state = self.state.get_mut();
+        state.cache.forget_changes();
+        state.end_transaction();
+        if let Some(mark) = state.committed {
+            self.set_mark(mark);
+        }
+    }
+
+    /// Notes the current state, so that [`undo`](Self::undo) can go back to it.
+    ///
+    /// A transaction needs this for each statement. If one fails, the others must stay.
+    pub(crate) fn begin_statement(&mut self) {
+        let mark = self.mark();
+        let state = self.state.get_mut();
+        state.cache.keep_old_pages();
+        state.statement = Some(mark);
+    }
+
+    /// Accepts the changes since [`begin_statement`](Self::begin_statement).
+    pub(crate) fn end_statement(&mut self) {
+        let state = self.state.get_mut();
+        state.cache.drop_old_pages();
+        state.statement = None;
+    }
+
+    /// Forgets the changes of the current statement. Without one, this is a
+    /// [`rollback`](Self::rollback).
+    pub(crate) fn undo(&mut self) {
+        let state = self.state.get_mut();
+        match state.statement {
+            Some(mark) => {
+                state.cache.restore_old_pages();
+                self.set_mark(mark);
+            }
+            None => self.rollback(),
+        }
+    }
+
+    /// Copies the newest pages from the log into the database, and empties the log.
+    ///
+    /// Returns false if another connection reads or writes at the moment. Then nothing happens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] inside a transaction. After any other error, the log still has
+    /// all changes.
+    pub fn checkpoint(&mut self) -> Result<bool> {
+        if !matches!(self.state.get_mut().access, Access::None) || self.in_transaction() {
+            return Err(Error::Invalid(
+                "a checkpoint is not possible inside a transaction".to_owned(),
+            ));
+        }
+        self.state.get_mut().check_usable()?;
+        let mut lock = match self.lock_for_writing() {
+            Err(Error::Locked) => return Ok(false),
+            lock => lock?,
+        };
+        let state = self.state.get_mut();
+        if !state.file.try_lock(Lock::Exclusive)? {
+            return Ok(false);
+        }
+        let result = state.refresh_for_use().and_then(|mark| {
+            state.move_log_to_database()?;
+            Ok(mark)
+        });
+        state.release();
+        let _ = lock.unlock();
+        self.set_mark(result?);
+        Ok(true)
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            header: self.header.get(),
+            page_count: self.page_count.get(),
+        }
+    }
+
+    pub(super) fn set_mark(&self, mark: Mark) {
+        self.header.set(mark.header);
+        self.page_count.set(mark.page_count);
+    }
+}
+
+impl Drop for Pager {
+    /// Leaves a complete database file behind, if nobody else uses it.
+    fn drop(&mut self) {
+        if self.state.get_mut().has_committed {
+            self.rollback();
+            // After an error, the changes stay in the log, where they are just as safe.
+            let _ = self.checkpoint();
+        }
+    }
+}
+
+impl State {
+    pub(super) fn check_usable(&self) -> Result<()> {
+        if self.condition == Condition::Lost {
+            let message = "an earlier error means that the database must be opened again";
+            return Err(Error::Invalid(message.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Like [`refresh`](Self::refresh), but an unfinished transaction of SQLite is an error.
+    fn refresh_for_use(&mut self) -> Result<Mark> {
+        let mark = self.refresh()?;
+        if self.condition == Condition::HotJournal {
+            return Err(Error::Unsupported(
+                "the -journal file shows an unfinished transaction, which we cannot undo",
+            ));
+        }
+        Ok(mark)
+    }
+
+    /// Finds the newest state of the database. We must have a lock on its file.
+    fn refresh(&mut self) -> Result<Mark> {
+        self.condition = if has_hot_journal(self.disk.as_ref())? {
+            Condition::HotJournal
+        } else {
+            Condition::Good
+        };
+        let look = self.wal.look(self.disk.open(FileName::Log)?)?;
+        // If reading the new state fails, the old one must not come back at the next call.
+        let known = self.committed.take();
+        match self.wal.refresh(look) {
+            Some(changed) => {
+                for page in &changed {
+                    self.cache.remove(*page);
+                }
+                if changed.is_empty() {
+                    self.committed = known;
+                }
+            }
+            None => self.cache.clear(),
+        }
+        let mark = match self.committed {
+            Some(mark) => mark,
+            None => self.read_mark()?,
+        };
+        self.committed = Some(mark);
+        Ok(mark)
+    }
+
+    /// Returns an error if somebody has committed since our snapshot.
+    fn check_newest(&mut self) -> Result<()> {
+        let look = self.wal.look(self.disk.open(FileName::Log)?)?;
+        if look.is_unchanged() {
+            Ok(())
+        } else {
+            Err(Error::Locked)
+        }
+    }
+
+    fn append_to_log(&mut self, header: &DatabaseHeader, page_count: u32) -> Result<()> {
+        let mut reserved = HashMap::new();
+        if header.reserved_space > 0 {
+            let numbers: Vec<PageNo> = self.cache.changed().keys().copied().collect();
+            for page in numbers {
+                reserved.insert(page, self.read_reserved(header, page)?);
+            }
+        }
+        let file = self.disk.create(FileName::Log)?;
+        let pages = self.cache.changed();
+        let result = self
+            .wal
+            .append(file, header.page_size, pages, &reserved, page_count);
+        if result.is_err() && !matches!(self.remove_failed_commit(), Ok(true)) {
+            self.condition = Condition::Lost;
+        }
+        result
+    }
+
+    /// Cuts the frames of a failed commit out of the log. Returns false if this is not possible.
+    ///
+    /// All frames can be there, and only the last sync has failed. Then other connections can
+    /// already read them. New frames in the same places would change what these readers see, so
+    /// we need the database for ourselves.
+    fn remove_failed_commit(&mut self) -> Result<bool> {
+        self.file.unlock()?;
+        let is_alone = self.file.try_lock(Lock::Exclusive)?;
+        if is_alone {
+            let mut log = self.disk.create(FileName::Log)?;
+            self.wal.cut(log.as_mut())?;
+            self.file.unlock()?;
+        }
+        // Our lock on the other file still prevents a checkpoint, so our snapshot stays valid.
+        Ok(self.file.try_lock(Lock::Shared)? && is_alone)
+    }
+
+    fn move_log_to_database(&mut self) -> Result<()> {
+        let Some((page_size, page_count)) = self.wal.database_size() else {
+            return Ok(());
+        };
+        // The writer of the newest frames can have stopped before its sync. If we lost them now,
+        // the database would have only some of their pages.
+        self.wal.sync()?;
+        let file = self.file.as_mut();
+        let file_len = u64::from(page_size.get()) * u64::from(page_count);
+        if file.size()? != file_len {
+            file.set_size(file_len)?;
+        }
+        let mut bytes = vec![0; page_size.get() as usize];
+        for page in self.wal.pages() {
+            // The database can become smaller, and the log can still have a page from before.
+            if page.get() <= page_count && self.wal.read_page(page, 0, &mut bytes)? {
+                file.write_at(page_size.offset_of(page), &bytes)?;
+            }
+        }
+        // The log may go only after all pages are safe in the database.
+        file.sync()?;
+        self.wal.clear()
+    }
+
+    fn end_transaction(&mut self) {
+        self.in_transaction = false;
+        self.cache.drop_old_pages();
+        self.statement = None;
+        if !matches!(self.access, Access::None) {
+            self.release();
+        }
+    }
+
+    /// Gives back all locks. After an error, we close the file, which does the same.
+    fn release(&mut self) {
+        if let Access::Write(mut lock) = mem::replace(&mut self.access, Access::None) {
+            let _ = lock.unlock();
+        }
+        if self.file.unlock().is_err() {
+            match self.disk.open(FileName::Database) {
+                Ok(Some(file)) => self.file = file,
+                _ => self.condition = Condition::Lost,
+            }
+        }
+    }
+}
+
+/// Gets a shared lock. A checkpoint can be in the way, but only for a short time.
+fn lock_for_reading(file: &mut dyn File) -> Result<()> {
+    let start = Instant::now();
+    while !file.try_lock(Lock::Shared)? {
+        if start.elapsed() > PATIENCE {
+            return Err(Error::Locked);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}

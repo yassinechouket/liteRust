@@ -5,11 +5,12 @@ use literust::format::cell::{self, InteriorCell};
 use literust::format::header::PageSize;
 use literust::format::page::{self, PageHeader, PageKind, PageNo};
 use literust::format::{record, varint};
+use literust::io::FileName;
 use literust::pager::Pager;
 use literust::{Error, Value};
 
 use crate::support::{
-    Operation, Rng, TempDb, TestFile, assert_healthy, number, our_rows, pragma, random_value,
+    Operation, Rng, TempDb, TestDisk, assert_healthy, number, our_rows, pragma, random_value,
     sqlite_rows,
 };
 
@@ -24,7 +25,7 @@ fn two_tables(name: &str, page_size: u16, reserved: u8) -> TempDb {
     db
 }
 
-fn open(file: &TestFile) -> Pager {
+fn open(file: &TestDisk) -> Pager {
     Pager::new(Box::new(file.clone())).unwrap()
 }
 
@@ -44,8 +45,8 @@ fn insert(pager: &mut Pager, root: PageNo, rowid: i64, values: &[Value]) -> bool
 }
 
 /// Stores the file and lets SQLite check its structure and its rows.
-fn assert_sqlite_agrees(db: &TempDb, file: &TestFile, models: &[(&str, &Model)], context: &str) {
-    db.write(&file.bytes());
+fn assert_sqlite_agrees(db: &TempDb, file: &TestDisk, models: &[(&str, &Model)], context: &str) {
+    db.write(&file.saved_bytes());
     let conn = db.connect();
     let result: String = pragma(&conn, "integrity_check");
     assert_eq!(result, "ok", "{context}");
@@ -71,7 +72,7 @@ fn random_changes(seed: u64, page_size: u16, reserved: u8, changes: usize) {
     let name = format!("random_changes_{page_size}_{reserved}_{seed}");
     let context = format!("seed {seed}, page size {page_size}, reserved {reserved}");
     let db = two_tables(&name, page_size, reserved);
-    let file = TestFile::with_bytes(db.read());
+    let file = TestDisk::with_database(db.read());
     let mut rng = Rng(seed);
     let mut pager = open(&file);
     pager.set_cache_pages(rng.below(20));
@@ -103,6 +104,7 @@ fn random_changes(seed: u64, page_size: u16, reserved: u8, changes: usize) {
         let tables = [("t", &models[0]), ("u", &models[1])];
         assert_sqlite_agrees(&db, &file, &tables, &context);
         if rng.below(2) == 0 {
+            drop(pager);
             pager = open(&file);
         }
     }
@@ -148,7 +150,7 @@ fn random_changes_match_a_btree_map_large_pages() {
 fn a_database_can_be_built_from_nothing() {
     for (page_size, tables) in [(512, 150), (4096, 300), (65_536, 1500)] {
         let db = TempDb::new(&format!("from_nothing_{page_size}"));
-        let file = TestFile::default();
+        let file = TestDisk::default();
         let size = PageSize::new(page_size).unwrap();
         let mut pager = Pager::create(Box::new(file.clone()), size).unwrap();
         let text = |text: &str| Value::Text(text.to_owned());
@@ -168,7 +170,7 @@ fn a_database_can_be_built_from_nothing() {
             insert(&mut pager, PageNo::FIRST, i, &row);
         }
         pager.commit().unwrap();
-        db.write(&file.bytes());
+        db.write(&file.saved_bytes());
         assert_healthy(&db);
         for (i, root) in (1..=tables).zip(roots) {
             let count = rows(&pager, root).len();
@@ -194,7 +196,7 @@ fn a_database_can_be_built_from_nothing() {
 #[test]
 fn page_1_can_have_a_single_child() {
     let db = TempDb::with_page_size("single_child", 512);
-    let file = TestFile::with_bytes(db.read());
+    let file = TestDisk::with_database(db.read());
     let mut pager = open(&file);
     let schema_row = |sql_len: usize| {
         let mut sql = "CREATE VIEW v AS SELECT 1 --".to_owned();
@@ -217,13 +219,13 @@ fn page_1_can_have_a_single_child() {
         insert(&mut pager, PageNo::FIRST, 1, &schema_row(sql_len));
         assert_eq!(levels(&pager), expected_levels, "{sql_len} bytes");
         pager.commit().unwrap();
-        db.write(&file.bytes());
+        db.write(&file.saved_bytes());
         assert_healthy(&db);
     }
     assert!(btree::delete(&mut pager, PageNo::FIRST, 1).unwrap());
     pager.commit().unwrap();
     assert_eq!(pager.header().freelist_count, 1);
-    db.write(&file.bytes());
+    db.write(&file.saved_bytes());
     assert_healthy(&db);
 }
 
@@ -234,13 +236,13 @@ fn page_counts(name: &str, rowids: &[i64]) -> (u64, u64) {
         Value::Text("a line of forty bytes, more or less..".into()),
     ];
     let ours = two_tables(&format!("{name}_ours"), 1024, 0);
-    let file = TestFile::with_bytes(ours.read());
+    let file = TestDisk::with_database(ours.read());
     let mut pager = open(&file);
     for &rowid in rowids {
         insert(&mut pager, number(2), rowid, &row);
     }
     pager.commit().unwrap();
-    ours.write(&file.bytes());
+    ours.write(&file.saved_bytes());
     assert_healthy(&ours);
 
     let theirs = two_tables(&format!("{name}_theirs"), 1024, 0);
@@ -279,7 +281,7 @@ fn trees_are_about_as_compact_as_in_sqlite() {
 #[test]
 fn one_insert_changes_only_a_few_pages() {
     let db = two_tables("few_pages", 512, 0);
-    let file = TestFile::with_bytes(db.read());
+    let file = TestDisk::with_database(db.read());
     let mut pager = open(&file);
     let row = [Value::Integer(5), Value::Text("some text".to_owned())];
     for rowid in 0..5000 {
@@ -288,12 +290,15 @@ fn one_insert_changes_only_a_few_pages() {
     pager.commit().unwrap();
     let mut most = 0;
     for rowid in 2000..2200 {
-        let before = file.log().len();
+        let before = file.operations().len();
         insert(&mut pager, number(2), rowid * 2 + 1, &row);
         pager.commit().unwrap();
-        let log = file.log();
-        let is_write = |operation: &&Operation| matches!(operation, Operation::Write { .. });
-        let writes = log[before..].iter().filter(is_write).count();
+        let operations = file.operations();
+        // A checkpoint also writes into the database.
+        let is_frame = |(name, operation): &&(FileName, Operation)| {
+            *name == FileName::Log && matches!(operation, Operation::Write { offset: 1.., .. })
+        };
+        let writes = operations[before..].iter().filter(is_frame).count();
         assert!(writes >= 2, "page 1 and the leaf");
         most = most.max(writes);
     }
@@ -304,7 +309,7 @@ fn one_insert_changes_only_a_few_pages() {
 #[test]
 fn an_error_undoes_the_whole_transaction() {
     let db = two_tables("undo", 512, 0);
-    let file = TestFile::with_bytes(db.read());
+    let file = TestDisk::with_database(db.read());
     let mut pager = open(&file);
     let mut model = Model::new();
     let mut rng = Rng(3);
@@ -314,7 +319,7 @@ fn an_error_undoes_the_whole_transaction() {
         model.insert(rowid * 2, row);
     }
     pager.commit().unwrap();
-    let before = file.bytes();
+    let before = file.saved_bytes();
     let large = record::encode(&[Value::Null, Value::Blob(vec![1; 420])]);
 
     let mut failures = 0;
@@ -338,7 +343,7 @@ fn an_error_undoes_the_whole_transaction() {
                 "rowid {rowid}, {reads} reads"
             );
             pager.commit().unwrap();
-            assert!(file.bytes() == before, "nothing is left to commit");
+            assert!(file.saved_bytes() == before, "nothing is left to commit");
         }
     }
     assert!(failures > 100, "{failures}");
@@ -346,7 +351,7 @@ fn an_error_undoes_the_whole_transaction() {
 
 #[test]
 fn a_rollback_returns_to_the_last_commit() {
-    let file = TestFile::default();
+    let file = TestDisk::default();
     let mut pager = Pager::create(Box::new(file.clone()), PageSize::DEFAULT).unwrap();
     // A new database becomes an empty one again.
     let root = btree::create(&mut pager).unwrap();
@@ -437,7 +442,7 @@ fn damaged_trees_are_errors() {
     ];
     let delete_error = |change: &dyn Fn(&mut Pager)| {
         let size = PageSize::new(512).unwrap();
-        let mut pager = Pager::create(Box::new(TestFile::default()), size).unwrap();
+        let mut pager = Pager::create(Box::new(TestDisk::default()), size).unwrap();
         for _ in 2..=8 {
             pager.allocate_page().unwrap();
         }
@@ -479,7 +484,7 @@ fn damaged_trees_are_errors() {
 
 #[test]
 fn a_record_that_sqlite_would_refuse_is_an_error() {
-    let mut pager = Pager::create(Box::new(TestFile::default()), PageSize::DEFAULT).unwrap();
+    let mut pager = Pager::create(Box::new(TestDisk::default()), PageSize::DEFAULT).unwrap();
     let root = btree::create(&mut pager).unwrap();
     pager.commit().unwrap();
     insert(&mut pager, root, 1, &[Value::Null]);
@@ -497,7 +502,7 @@ fn a_record_that_sqlite_would_refuse_is_an_error() {
 /// Only the first three children of a page are real. That is enough for a balance.
 fn full_tree(levels: u32) -> Pager {
     let size = PageSize::new(512).unwrap();
-    let mut pager = Pager::create(Box::new(TestFile::default()), size).unwrap();
+    let mut pager = Pager::create(Box::new(TestDisk::default()), size).unwrap();
     // The root is page 2, and each other level has three pages.
     for _ in 1..=1 + 3 * (levels - 1) {
         pager.allocate_page().unwrap();
@@ -571,7 +576,7 @@ fn a_cell_must_fit_into_the_gap() {
 #[test]
 fn damaged_files_never_cause_a_panic() {
     let db = two_tables("damaged_writes", 512, 0);
-    let file = TestFile::with_bytes(db.read());
+    let file = TestDisk::with_database(db.read());
     let mut pager = open(&file);
     let mut rng = Rng(9);
     for rowid in 0..400 {
@@ -582,7 +587,7 @@ fn damaged_files_never_cause_a_panic() {
         btree::delete(&mut pager, number(2), rowid).unwrap();
     }
     pager.commit().unwrap();
-    let original = file.bytes();
+    let original = file.saved_bytes();
 
     let mut errors = 0;
     for seed in 0..3000 {
@@ -595,7 +600,7 @@ fn damaged_files_never_cause_a_panic() {
             let at = page * 512 + rng.below(area);
             bytes[at] = rng.next().to_le_bytes()[0] >> rng.below(8);
         }
-        let mut pager = open(&TestFile::with_bytes(bytes));
+        let mut pager = open(&TestDisk::with_database(bytes));
         for _ in 0..40 {
             let rowid = i64::try_from(rng.below(420)).unwrap();
             let record = record::encode(&random_row(&mut rng, 512));
@@ -627,7 +632,7 @@ fn sqlite_and_literust_can_take_turns() {
         model.extend(sqlite_rows(&conn, "SELECT rowid, a, b FROM t", []));
         drop(conn);
 
-        let file = TestFile::with_bytes(db.read());
+        let file = TestDisk::with_database(db.read());
         let mut pager = open(&file);
         for _ in 0..200 {
             let rowid = i64::try_from(rng.below(1200)).unwrap();
@@ -649,7 +654,7 @@ fn sqlite_and_literust_can_take_turns() {
 #[test]
 fn neighbours_are_sorted_by_page_number() {
     let size = PageSize::new(512).unwrap();
-    let mut pager = Pager::create(Box::new(TestFile::default()), size).unwrap();
+    let mut pager = Pager::create(Box::new(TestDisk::default()), size).unwrap();
     let root = btree::create(&mut pager).unwrap();
     // The free pages come back in the other direction: 8, 7, 6, and so on.
     let free: Vec<PageNo> = (3..=8).map(|_| pager.allocate_page().unwrap()).collect();
@@ -674,7 +679,7 @@ fn neighbours_are_sorted_by_page_number() {
 /// SQLite never uses less than 4 bytes for a cell, even for a shorter record.
 #[test]
 fn very_short_records_use_four_bytes() {
-    let file = TestFile::default();
+    let file = TestDisk::default();
     let mut pager = Pager::create(Box::new(file), PageSize::new(512).unwrap()).unwrap();
     let root = btree::create(&mut pager).unwrap();
     for rowid in 0..100 {
@@ -688,6 +693,7 @@ fn very_short_records_use_four_bytes() {
         assert_eq!(cursor.record().unwrap(), Some(vec![1]));
         cursor.advance().unwrap();
     }
+    drop(cursor);
 
     // The space of a deleted row is free again, and the others still use 4 bytes each.
     let root = btree::create(&mut pager).unwrap();

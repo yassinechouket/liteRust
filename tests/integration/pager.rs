@@ -6,11 +6,11 @@ use literust::Error;
 use literust::btree::TableCursor;
 use literust::format::header::{self, DatabaseHeader, PageSize};
 use literust::format::page::PageNo;
-use literust::io::{File, MemoryFile};
+use literust::io::{Disk, File, FileName, Lock, MemoryDisk};
 use literust::pager::{CacheStats, Pager};
 
 use crate::support::{
-    Operation, Rng, TempDb, TestFile, assert_healthy, number, our_rows, pragma, sqlite_rows,
+    Operation, Rng, TempDb, TestDisk, assert_healthy, number, our_rows, pragma, sqlite_rows,
 };
 
 #[test]
@@ -21,12 +21,8 @@ fn sqlite_accepts_a_new_database() {
     );
     for page_size in [512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536] {
         let db = TempDb::new(&format!("create_{page_size}"));
-        let file = fs::File::create_new(db.path()).unwrap();
         let page_size = PageSize::new(page_size).unwrap();
-        let mut pager = Pager::create(Box::new(file), page_size).unwrap();
-        assert_eq!(db.read().len(), 0, "nothing is written before the commit");
-        pager.commit().unwrap();
-        drop(pager);
+        drop(Pager::create_file(db.path(), page_size).unwrap());
 
         let conn = db.connect();
         assert_eq!(pragma::<String>(&conn, "integrity_check"), "ok");
@@ -47,9 +43,7 @@ fn sqlite_accepts_a_new_database() {
 
 #[test]
 fn a_new_database_needs_an_empty_file() {
-    let file = MemoryFile {
-        bytes: b"important notes".to_vec(),
-    };
+    let file = MemoryDisk::with_database(b"important notes".to_vec());
     let result = Pager::create(Box::new(file), PageSize::DEFAULT);
     assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
 }
@@ -79,7 +73,7 @@ fn random_page_changes_survive_and_sqlite_agrees() {
             used.insert(row.get::<_, u32>(0).unwrap());
         }
 
-        let file = TestFile::with_bytes(db.read());
+        let file = TestDisk::with_database(db.read());
         let open = || {
             let mut pager = Pager::new(Box::new(file.clone())).unwrap();
             pager.set_cache_pages(3);
@@ -93,6 +87,7 @@ fn random_page_changes_survive_and_sqlite_agrees() {
             match (rng.below(20), any_page) {
                 (0, _) => {
                     pager.commit().unwrap();
+                    drop(pager);
                     pager = open();
                 }
                 (1..=4, Some(page)) => {
@@ -127,7 +122,7 @@ fn random_page_changes_survive_and_sqlite_agrees() {
 
         // Every page now belongs to a table or to the list of free pages.
         let after = TempDb::new(&format!("random_pages_{seed}_after"));
-        after.write(&file.bytes());
+        after.write(&file.saved_bytes());
         assert_healthy(&after);
         let conn = after.connect();
         let free = pragma::<u32>(&conn, "freelist_count");
@@ -168,7 +163,7 @@ fn trunk_pages_are_as_full_as_in_sqlite() {
     );
     let sqlite = trunk_sizes(&db.read());
 
-    let file = TestFile::default();
+    let file = TestDisk::default();
     let page_size = PageSize::new(512).unwrap();
     let mut pager = Pager::create(Box::new(file.clone()), page_size).unwrap();
     let new: Vec<PageNo> = (0..400).map(|_| pager.allocate_page().unwrap()).collect();
@@ -176,7 +171,7 @@ fn trunk_pages_are_as_full_as_in_sqlite() {
         pager.free_page(page).unwrap();
     }
     pager.commit().unwrap();
-    let ours = trunk_sizes(&file.bytes());
+    let ours = trunk_sizes(&file.saved_bytes());
 
     assert!(ours.len() >= 3 && sqlite.len() >= 3);
     assert_eq!(ours.iter().max(), sqlite.iter().max());
@@ -185,7 +180,7 @@ fn trunk_pages_are_as_full_as_in_sqlite() {
 
 #[test]
 fn the_newest_free_page_is_used_first() {
-    let file = TestFile::default();
+    let file = TestDisk::default();
     let mut pager = Pager::create(Box::new(file), PageSize::DEFAULT).unwrap();
     let new: Vec<PageNo> = (0..3).map(|_| pager.allocate_page().unwrap()).collect();
     assert_eq!(new, [2, 3, 4].map(number));
@@ -233,7 +228,7 @@ fn damaged_free_lists_are_errors() {
     for (name, at, value) in cases {
         let mut bytes = original.clone();
         bytes[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
-        let mut pager = Pager::new(Box::new(MemoryFile { bytes })).unwrap();
+        let mut pager = Pager::new(Box::new(MemoryDisk::with_database(bytes))).unwrap();
         let result = pager.allocate_page();
         assert!(
             matches!(result, Err(Error::Corrupt(_))),
@@ -245,12 +240,12 @@ fn damaged_free_lists_are_errors() {
     for (at, value) in [(trunk + 4, 127), (36, 0), (36, u32::MAX)] {
         let mut bytes = original.clone();
         bytes[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
-        let mut pager = Pager::new(Box::new(MemoryFile { bytes })).unwrap();
+        let mut pager = Pager::new(Box::new(MemoryDisk::with_database(bytes))).unwrap();
         let result = pager.free_page(number(2));
         assert!(matches!(result, Err(Error::Corrupt(_))), "{result:?}");
     }
 
-    let mut pager = Pager::new(Box::new(MemoryFile { bytes: original })).unwrap();
+    let mut pager = Pager::new(Box::new(MemoryDisk::with_database(original))).unwrap();
     for wrong in [1, past_the_end] {
         let result = pager.free_page(number(wrong));
         assert!(matches!(result, Err(Error::Corrupt(_))), "{result:?}");
@@ -265,7 +260,6 @@ fn refuses_changes_that_it_could_do_wrong() {
             "vacuum",
             format!("PRAGMA auto_vacuum = INCREMENTAL; {table}"),
         ),
-        ("wal", format!("PRAGMA journal_mode = WAL; {table}")),
         ("newer", table.to_owned()),
         ("old_format", table.to_owned()),
         ("read_only", table.to_owned()),
@@ -305,15 +299,33 @@ fn refuses_changes_that_it_could_do_wrong() {
                 "{name}: {result:?}"
             );
         }
+        // Nothing is locked any more, or the other connection could not do this.
+        let result = Pager::open(db.path()).unwrap().checkpoint();
+        match name {
+            "read_only" | "journal" => assert!(matches!(result, Err(Error::Unsupported(_)))),
+            _ => assert!(result.unwrap(), "{name}"),
+        }
         set_read_only(false); // so that the test can delete it
     }
 }
 
+/// Returns the changes of the files since `start`, without the bytes.
+fn operations(disk: &TestDisk, start: usize) -> Vec<(FileName, &'static str, u64)> {
+    let operations = disk.operations().into_iter().skip(start);
+    operations
+        .map(|(file, operation)| match operation {
+            Operation::Write { offset, .. } => (file, "write", offset),
+            Operation::SetSize(size) => (file, "size", size),
+            Operation::Sync => (file, "sync", 0),
+        })
+        .collect()
+}
+
 #[test]
 fn a_commit_writes_only_the_changed_pages() {
-    let original = with_free_pages("commit_writes").read();
-    let file = TestFile::with_bytes(original.clone());
-    let mut pager = Pager::new(Box::new(file.clone())).unwrap();
+    use FileName::{Database, Log};
+    let disk = TestDisk::with_database(with_free_pages("commit_writes").read());
+    let mut pager = Pager::new(Box::new(disk.clone())).unwrap();
     pager.set_cache_pages(1);
 
     let old = pager.read_page(number(9)).unwrap();
@@ -323,34 +335,49 @@ fn a_commit_writes_only_the_changed_pages() {
         pager.read_page(number(page)).unwrap(); // pushes every unchanged page out
     }
     assert_ne!(pager.read_page(number(9)).unwrap(), old);
-    assert_eq!(file.log(), []);
+    assert_eq!(disk.operations(), []);
 
+    // The header of the log, and then the pages 1, 5, and 9.
+    let frame = |frame: u64| (Log, "write", 32 + frame * (24 + 512));
     pager.commit().unwrap();
-    let write = |page: u64| Operation::Write {
-        offset: (page - 1) * 512,
-    };
-    let expected = [write(1), write(5), write(9), Operation::Sync];
-    assert_eq!(file.log(), expected);
+    let sync = (Log, "sync", 0);
+    let header = (Log, "write", 0);
+    let expected = [header, sync, frame(0), frame(1), frame(2), sync];
+    assert_eq!(operations(&disk, 0), expected);
     pager.commit().unwrap();
-    assert_eq!(file.log(), expected, "there was nothing left to write");
+    assert_eq!(operations(&disk, 6), [], "there was nothing left to write");
 
     // Nobody reads a free page, so its changes are not worth a write.
     let trunk = pager.header().first_freelist_page.unwrap();
     let new = pager.allocate_page().unwrap();
     pager.commit().unwrap();
-    let before = file.log().len();
+    let before = disk.operations().len();
     pager.change_page(new).unwrap().fill(7);
     pager.free_page(new).unwrap();
     pager.commit().unwrap();
-    let page = |page: PageNo| write(page.get().into());
-    let expected = [write(1), page(trunk), Operation::Sync];
-    assert_eq!(file.log()[before..], expected);
+    assert_eq!(operations(&disk, before), [frame(6), frame(7), sync]);
+
+    // A checkpoint writes each page once, and only then empties the log.
+    let before = disk.operations().len();
+    assert!(pager.checkpoint().unwrap());
+    let page = |page: u32| (Database, "write", u64::from(page - 1) * 512);
+    let expected = [
+        sync, // of a commit that could have stopped too early
+        page(1),
+        page(new.get()),
+        page(5),
+        page(9),
+        page(trunk.get()),
+        (Database, "sync", 0),
+        (Log, "size", 0),
+    ];
+    assert_eq!(operations(&disk, before), expected);
 }
 
 #[test]
 fn a_commit_changes_only_the_changed_bytes() {
     let original = with_free_pages("commit_bytes").read();
-    let file = TestFile::with_bytes(original.clone());
+    let file = TestDisk::with_database(original.clone());
     let mut pager = Pager::new(Box::new(file.clone())).unwrap();
     pager.change_page(number(9)).unwrap()[3] ^= 0xff;
     pager.change_page(number(5)).unwrap()[3] ^= 0xff;
@@ -362,7 +389,8 @@ fn a_commit_changes_only_the_changed_bytes() {
     pager.read_page(number(9)).unwrap();
     assert_eq!(pager.cache_stats().misses, misses);
 
-    let bytes = file.bytes();
+    assert!(pager.checkpoint().unwrap());
+    let bytes = file.saved_bytes();
     let counter = |file: &[u8]| u32::from_be_bytes(file[24..28].try_into().unwrap());
     assert_eq!(counter(&bytes), counter(&original) + 1);
     let changed: Vec<usize> = (100..bytes.len())
@@ -372,7 +400,37 @@ fn a_commit_changes_only_the_changed_bytes() {
 
     pager.change_page(number(5)).unwrap().fill(1);
     drop(pager);
-    assert_eq!(file.bytes(), bytes, "changes without a commit are lost");
+    assert_eq!(
+        file.saved_bytes(),
+        bytes,
+        "changes without a commit are lost"
+    );
+}
+
+/// The bytes at the end of a page can belong to an extension of SQLite, such as a checksum.
+#[test]
+fn a_commit_keeps_the_reserved_bytes() {
+    let db = TempDb::with_reserved_space("reserved_bytes", 512, 32);
+    db.connect().execute_batch("CREATE TABLE t(a)").unwrap();
+    let mut bytes = db.read();
+    let reserved = 1024 - 32..1024;
+    bytes[reserved.clone()].fill(7);
+    let disk = TestDisk::with_database(bytes);
+    let mut pager = Pager::new(Box::new(disk.clone())).unwrap();
+    for i in 1..=2 {
+        pager.change_page(number(2)).unwrap()[100] ^= i;
+        let new_page = pager.allocate_page().unwrap();
+        pager.commit().unwrap();
+        let saved = disk.saved_bytes();
+        assert_eq!(saved[reserved.clone()], [7; 32], "commit {i}");
+        let end = new_page.get() as usize * 512;
+        assert_eq!(saved[end - 32..end], [0; 32], "commit {i}");
+
+        // From now on, the bytes in the log are newer than those in the database.
+        let mut old = disk.bytes();
+        old[reserved.clone()].fill(9);
+        disk.set_bytes(old);
+    }
 }
 
 #[test]
@@ -389,15 +447,15 @@ fn a_commit_repairs_old_header_fields() {
     bytes[92..96].fill(0xff);
     bytes[96..100].copy_from_slice(&3_006_000_u32.to_be_bytes());
 
-    let file = TestFile::with_bytes(bytes);
+    let file = TestDisk::with_database(bytes);
     let mut pager = Pager::new(Box::new(file.clone())).unwrap();
     assert_eq!(pager.header().page_count, None);
     let page = pager.allocate_page().unwrap();
     pager.free_page(page).unwrap();
     pager.commit().unwrap();
 
-    db.write(&file.bytes());
-    let header = DatabaseHeader::parse(file.bytes().first_chunk().unwrap()).unwrap();
+    db.write(&file.saved_bytes());
+    let header = DatabaseHeader::parse(file.saved_bytes().first_chunk().unwrap()).unwrap();
     assert_eq!(header.reserved_space, 32);
     assert_eq!(header.page_count, Some(old_count + 1));
     assert_eq!(header.sqlite_version, header::SQLITE_VERSION);
@@ -409,28 +467,34 @@ fn a_commit_repairs_old_header_fields() {
 fn a_failed_commit_can_be_repeated() {
     let original = with_free_pages("failed_commit").read();
     let run = |changes_that_work: Option<usize>| {
-        let file = TestFile::with_bytes(original.clone());
-        let mut pager = Pager::new(Box::new(file.clone())).unwrap();
+        let disk = TestDisk::with_database(original.clone());
+        let mut pager = Pager::new(Box::new(disk.clone())).unwrap();
         while pager.header().freelist_count > 0 {
             pager.allocate_page().unwrap();
         }
         let new_page = pager.allocate_page().unwrap();
         pager.change_page(new_page).unwrap().fill(5);
 
-        file.fail_after(changes_that_work);
+        disk.fail_after(changes_that_work);
         let result = pager.commit();
         assert_eq!(result.is_err(), changes_that_work.is_some(), "{result:?}");
-        file.fail_after(None);
+        disk.fail_after(None);
+        // Without a log, nothing can be lost. Otherwise the failed frames may still be there.
+        if changes_that_work > Some(0) {
+            let error = pager.commit().unwrap_err().to_string();
+            assert!(error.contains("must be opened again"), "{error}");
+            return None;
+        }
         pager.commit().unwrap();
-        (file.bytes(), file.log())
+        let operations = disk.operations().len();
+        drop(pager);
+        Some((disk.bytes(), operations))
     };
-    let (expected, log) = run(None);
-    assert_eq!(log.first(), Some(&Operation::SetSize));
-    assert_eq!(log.last(), Some(&Operation::Sync));
-    for changes_that_work in 0..log.len() {
-        let (bytes, log) = run(Some(changes_that_work));
-        assert_eq!(log.last(), Some(&Operation::Sync));
-        assert!(bytes == expected, "after {changes_that_work} changes");
+    let (expected, operations) = run(None).unwrap();
+    for changes_that_work in 0..operations {
+        if let Some((bytes, _)) = run(Some(changes_that_work)) {
+            assert!(bytes == expected, "after {changes_that_work} changes");
+        }
     }
 }
 
@@ -439,6 +503,24 @@ fn a_failed_commit_can_be_repeated() {
 struct SparseFile {
     size: u64,
     parts: BTreeMap<u64, Vec<u8>>,
+}
+
+/// The size and the parts of the database, and a place for the other files.
+#[derive(Debug)]
+struct SparseDisk((u64, BTreeMap<u64, Vec<u8>>), MemoryDisk);
+
+impl Disk for SparseDisk {
+    fn open(&self, name: FileName) -> io::Result<Option<Box<dyn File>>> {
+        if name == FileName::Database {
+            let (size, parts) = self.0.clone();
+            return Ok(Some(Box::new(SparseFile { size, parts })));
+        }
+        self.1.open(name)
+    }
+
+    fn create(&self, name: FileName) -> io::Result<Box<dyn File>> {
+        self.1.create(name)
+    }
 }
 
 impl File for SparseFile {
@@ -464,24 +546,29 @@ impl File for SparseFile {
     fn sync(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    fn try_lock(&mut self, _lock: Lock) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
 fn the_page_with_the_lock_byte_stays_empty() {
-    let new_file = TestFile::default();
+    let new_file = TestDisk::default();
     let page_size = PageSize::new(65_536).unwrap();
-    let mut pager = Pager::create(Box::new(new_file.clone()), page_size).unwrap();
-    pager.commit().unwrap();
+    drop(Pager::create(Box::new(new_file.clone()), page_size).unwrap());
 
     // The byte at 1 GB is the first one of page 16,385.
     let page_count: u32 = 16_383;
-    let mut page_1 = new_file.bytes();
+    let mut page_1 = new_file.saved_bytes();
     page_1[28..32].copy_from_slice(&page_count.to_be_bytes());
-    let file = SparseFile {
-        size: u64::from(page_count) * 65_536,
-        parts: BTreeMap::from([(0, page_1)]),
-    };
-    let mut pager = Pager::new(Box::new(file)).unwrap();
+    let size = u64::from(page_count) * 65_536;
+    let disk = SparseDisk((size, BTreeMap::from([(0, page_1)])), MemoryDisk::default());
+    let mut pager = Pager::new(Box::new(disk)).unwrap();
     let new: Vec<u32> = (0..3)
         .map(|_| pager.allocate_page().unwrap().get())
         .collect();

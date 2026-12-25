@@ -58,7 +58,7 @@ impl Pager {
     ///
     /// The page comes from the list of free pages. If the list is empty, the database grows.
     pub fn allocate_page(&mut self) -> Result<PageNo> {
-        self.check_writable()?;
+        self.begin_write()?;
         let number = match self.first_trunk()? {
             Some(trunk) => self.take_free_page(trunk)?,
             None => self.grow()?,
@@ -71,7 +71,7 @@ impl Pager {
     ///
     /// The caller must make sure that nothing in the database points to the page.
     pub fn free_page(&mut self, number: PageNo) -> Result<()> {
-        self.check_writable()?;
+        self.begin_write()?;
         if !self.can_be_free(number) {
             return Err(Error::Corrupt("a page that cannot be free was freed"));
         }
@@ -85,7 +85,7 @@ impl Pager {
                 write_u32(page, 4, read_u32(page, 4) + 1);
                 write_u32(page, Trunk::leaf_offset(trunk.leaves), number.get());
                 self.state.get_mut().cache.remove(number);
-                self.header.freelist_count += 1;
+                self.header.get_mut().freelist_count += 1;
                 return Ok(());
             }
         }
@@ -95,17 +95,17 @@ impl Pager {
             0,
             first.map_or(0, PageNo::get),
         );
-        self.header.first_freelist_page = Some(number);
-        self.header.freelist_count += 1;
+        self.header.get_mut().first_freelist_page = Some(number);
+        self.header.get_mut().freelist_count += 1;
         Ok(())
     }
 
     /// Returns the first trunk page, or `None` if there are no free pages.
     fn first_trunk(&self) -> Result<Option<PageNo>> {
-        let count = u64::from(self.header.freelist_count);
-        match self.header.first_freelist_page {
+        let count = u64::from(self.header.get().freelist_count);
+        match self.header.get().first_freelist_page {
             None if count == 0 => Ok(None),
-            Some(trunk) if (1..self.page_count).contains(&count) => Ok(Some(trunk)),
+            Some(trunk) if (1..self.page_count()).contains(&count) => Ok(Some(trunk)),
             _ => Err(BAD_LIST),
         }
     }
@@ -129,33 +129,33 @@ impl Pager {
             let page = self.change_page(first)?;
             write_u32(page, 4, read_u32(page, 4) - 1);
         } else {
-            self.header.first_freelist_page = trunk.next;
+            self.header.get_mut().first_freelist_page = trunk.next;
         }
-        self.header.freelist_count -= 1;
+        self.header.get_mut().freelist_count -= 1;
         Ok(number)
     }
 
     /// Adds a page at the end of the database.
     fn grow(&mut self) -> Result<PageNo> {
-        let mut number = self.page_count + 1;
+        let mut number = self.page_count() + 1;
         if number == self.lock_page() {
             number += 1;
         }
         if number > MAX_PAGES {
             return Err(Error::Unsupported("the database has too many pages"));
         }
-        self.page_count = number;
+        self.page_count.set(number);
         let number = u32::try_from(number).ok().and_then(PageNo::new);
         Ok(number.expect("the number is between 2 and MAX_PAGES"))
     }
 
     fn can_be_free(&self, number: PageNo) -> bool {
         let number = u64::from(number.get());
-        (2..=self.page_count).contains(&number) && number != self.lock_page()
+        (2..=self.page_count()).contains(&number) && number != self.lock_page()
     }
 
     /// Returns the number of the page that contains the lock byte.
     fn lock_page(&self) -> u64 {
-        LOCK_BYTE / u64::from(self.header.page_size.get()) + 1
+        LOCK_BYTE / u64::from(self.header.get().page_size.get()) + 1
     }
 }

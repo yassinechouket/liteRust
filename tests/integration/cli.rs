@@ -79,7 +79,7 @@ fn info_describes_a_database() {
 }
 
 #[test]
-fn info_warns_when_the_log_has_newer_changes() {
+fn info_and_log_show_the_write_ahead_log() {
     let db = TempDb::new("cli_wal");
     let conn = db.connect();
     conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(a)")
@@ -87,13 +87,37 @@ fn info_warns_when_the_log_has_newer_changes() {
     // The open connection keeps the table in the log.
     let output = info(db.path());
     assert_line(stdout(&output), "journal", "write-ahead log");
-    assert!(stdout(&output).contains("note: the -wal file"));
+    assert_line(stdout(&output), "log frames", "2");
+    assert_line(stdout(&output), "pages", "2");
+
+    // A copy, because SQLite may change its log at any time.
+    let copy = TempDb::new("cli_wal_copy");
+    copy.write(&db.read());
+    let mut log = fs::read(db.wal_path()).unwrap();
+    log.extend([0; 5000]);
+    fs::write(copy.wal_path(), &log).unwrap();
+    let show = || {
+        let output = literust(&["log", copy.path().to_str().unwrap()]);
+        stdout(&output).to_owned()
+    };
+    let text = show();
+    assert_line(&text, "page size", "4096");
+    assert!(text.contains("commit, the database has 2 pages"), "{text}");
+    assert!(!text.contains("without a commit"), "{text}");
+    assert!(text.contains("damaged, cut, or old: 2"), "{text}");
+    fs::write(copy.wal_path(), &log[..32 + 4120]).unwrap();
+    assert!(show().contains("without a commit, which do not count: 1"));
+    fs::remove_file(copy.wal_path()).unwrap();
+    assert_eq!(show(), "the log is empty\n");
 }
 
 #[test]
 fn info_explains_files_that_it_cannot_read() {
     let db = TempDb::new("cli_bad");
     assert_error(&info(db.path()), ""); // the message comes from the operating system
+    let path = db.path().to_str().unwrap();
+    assert_error(&literust(&["log", path]), "");
+    assert_error(&literust(&["tables", path]), "file does not exist");
 
     db.write(b"SQLite format 3\0");
     assert_error(&info(db.path()), "shorter than 100 bytes");
@@ -128,7 +152,7 @@ fn info_notices_missing_pages() {
 
     // After a crash, the missing pages can be in the log, so this is not an error.
     fs::copy(db.wal_path(), cut.wal_path()).unwrap();
-    assert!(stdout(&info(cut.path())).contains("note: the -wal file"));
+    assert_line(stdout(&info(cut.path())), "journal", "write-ahead log");
 }
 
 fn users() -> &'static str {
@@ -220,6 +244,31 @@ sqlite_schema          1       1          0
     let again = literust(&["create", path]);
     assert_eq!(again.status.code(), Some(1));
     assert_eq!(db.read(), before, "an existing file must stay as it is");
+}
+
+/// The files are then in the current directory, which has an empty name here.
+#[test]
+fn a_path_can_be_only_a_file_name() {
+    let db = TempDb::new("cli_only_a_name");
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_literust"))
+            .args(args)
+            .current_dir(db.path().parent().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The program can end before it reads its input.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        stdout(&output).to_owned()
+    };
+    let name = db.path().file_name().unwrap().to_str().unwrap();
+    run(&["create", name], "");
+    let sql = "CREATE TABLE t(a); INSERT INTO t VALUES (7); SELECT * FROM t;";
+    assert_eq!(run(&[name], sql), "7\n");
 }
 
 #[test]

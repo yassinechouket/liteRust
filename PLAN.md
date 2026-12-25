@@ -137,4 +137,4 @@ The project has three parts. You can stop after any step and still have somethin
 
 ## Out of scope
 
-liteRust does not include views, triggers, foreign keys, window functions, JSON, full-text search, vectors, encryption, a C API, language bindings, replication, or the Postgres frontend. It supports UTF-8 databases and one process at a time.
+liteRust does not include views, triggers, foreign keys, window functions, JSON, full-text search, vectors, encryption, a C API, language bindings, replication, or the Postgres frontend. It supports UTF-8 databases. Many processes can read one, and one of them can write.

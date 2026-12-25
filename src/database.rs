@@ -7,17 +7,20 @@ use crate::compile::compile;
 use crate::format::header::TextEncoding;
 use crate::format::page::{PageHeader, PageNo};
 use crate::format::record;
-use crate::pager::{Pager, SideFile};
+use crate::pager::Pager;
 use crate::schema::{OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, SchemaObject};
 use crate::sql;
-use crate::sql::ast::Statement;
+use crate::sql::ast::{Statement, TransactionMode};
 use crate::vdbe::{self, Rows};
 use crate::{Error, Result};
 
 /// An open database.
 ///
-/// It shows the file as it was when you opened it. If another program changes the file, open it
-/// again. Step 8 adds locks, which also protect a query that is still running.
+/// Many connections can read the same file while one of them changes it. Each query sees the
+/// state from its start, even if another connection commits while the query runs.
+///
+/// Do not use the same file with SQLite at the same time. On Windows, the locks of both exclude
+/// each other. On Linux and macOS, they do not.
 ///
 /// Only one thread can use it, so this does not compile:
 ///
@@ -36,7 +39,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`Error::Unsupported`] if we could show wrong data. This happens for
-    /// UTF-16 text, and when a part of the data is in a `-wal` or `-journal` file.
+    /// UTF-16 text, and when SQLite must first undo a transaction from a `-journal` file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::new(Pager::open(path.as_ref())?)
     }
@@ -50,15 +53,8 @@ impl Database {
         if pager.header().text_encoding != TextEncoding::Utf8 {
             return Err(Error::Unsupported("the database stores text as UTF-16"));
         }
-        match pager.side_file() {
-            None => Ok(Self { pager }),
-            Some(SideFile::Wal) => Err(Error::Unsupported(
-                "the -wal file may hold newer changes, which we cannot read yet",
-            )),
-            Some(SideFile::HotJournal) => Err(Error::Unsupported(
-                "the -journal file shows an unfinished transaction, which we cannot undo yet",
-            )),
-        }
+        drop(pager.snapshot()?); // this finds an unfinished transaction
+        Ok(Self { pager })
     }
 
     /// Starts a query. The rows come one at a time, while the program runs.
@@ -97,22 +93,24 @@ impl Database {
             let message = "this statement changes the database, so it needs `execute`";
             return Err(Error::Invalid(message.to_owned()));
         }
-        Ok(Rows::new(&self.pager, compile(statement, &self.schema()?)?))
+        // The program is only right for the schema of the same state.
+        let snapshot = self.pager.snapshot()?;
+        let program = compile(statement, &self.schema()?)?;
+        Ok(Rows::new(snapshot, program))
     }
 
     /// Runs one or more statements, and returns how many rows they changed.
     ///
-    /// Each statement saves its own changes. After an error, the changes of the earlier
-    /// statements stay, and the later statements do not run.
+    /// After an error, the later statements do not run. The changes of the earlier ones stay.
     ///
-    /// Nothing protects the file yet if the computer stops during a change, or if two programs
-    /// change it at the same time. Step 8 adds this.
+    /// Each statement saves its own changes, except between `BEGIN` and `COMMIT`. When this
+    /// function returns, the saved changes survive a crash.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Constraint`] if a row breaks a rule of its table, [`Error::Syntax`] if
-    /// the text is not SQL, and the errors of [`run`](Self::run). After a syntax error, no
-    /// statement has run.
+    /// Returns [`Error::Constraint`] if a row breaks a rule of its table, [`Error::Locked`] if
+    /// another connection is changing the database, [`Error::Syntax`] if the text is not SQL,
+    /// and the errors of [`run`](Self::run). After a syntax error, no statement has run.
     ///
     /// # Examples
     ///
@@ -137,14 +135,81 @@ impl Database {
     ///
     /// Returns the same errors as [`execute`](Self::execute).
     pub fn change(&mut self, statement: &Statement) -> Result<u64> {
-        let program = compile(statement, &self.schema()?)?;
+        match statement {
+            Statement::Begin(mode) => self.begin(*mode)?,
+            Statement::Commit | Statement::Rollback if !self.pager.in_transaction() => {
+                let action = match statement {
+                    Statement::Commit => "commit",
+                    _ => "rollback",
+                };
+                let message = format!("cannot {action} - no transaction is active");
+                return Err(Error::Invalid(message));
+            }
+            Statement::Commit => {
+                let result = self.pager.commit();
+                return result.inspect_err(|_| self.pager.rollback()).map(|()| 0);
+            }
+            Statement::Rollback => self.pager.rollback(),
+            _ if statement.is_query() => {
+                for row in self.run(statement)? {
+                    row?; // nobody wants the rows
+                }
+            }
+            _ => return self.change_rows(statement),
+        }
+        Ok(0)
+    }
+
+    fn begin(&mut self, mode: TransactionMode) -> Result<()> {
+        // With a log, readers never wait for a writer. So `EXCLUSIVE` has nothing to add.
+        if mode != TransactionMode::Deferred {
+            self.pager.begin_write()?;
+        }
+        if self.pager.in_transaction() {
+            let message = "cannot start a transaction within a transaction";
+            return Err(Error::Invalid(message.to_owned()));
+        }
+        self.pager.begin();
+        Ok(())
+    }
+
+    fn change_rows(&mut self, statement: &Statement) -> Result<u64> {
+        let prepare = |db: &Self| compile(statement, &db.schema()?);
+        let had_snapshot = self.pager.has_snapshot();
+        let result = prepare(self);
+        if !had_snapshot {
+            // To read the schema is not yet the first read of a transaction.
+            self.pager.end_snapshot();
+        }
+        // A statement with a mistake, or one that has nothing to do, does not need the lock.
+        let mut program = result?;
+        if !had_snapshot && program.is_change() {
+            let cookie = self.pager.header().schema_cookie;
+            self.pager.begin_write()?;
+            if self.pager.header().schema_cookie != cookie {
+                // Somebody has changed a table between our two looks at the database.
+                program = prepare(self).inspect_err(|_| {
+                    if !self.pager.in_transaction() {
+                        self.pager.rollback();
+                    }
+                })?;
+            }
+        }
         vdbe::execute(program, &mut self.pager)
+    }
+
+    /// Moves all changes from the `-wal` file into the database file.
+    ///
+    /// This also happens on its own when the log is large, and when the database closes.
+    /// Returns false if another connection uses the database, because then it is not possible.
+    pub fn checkpoint(&mut self) -> Result<bool> {
+        self.pager.checkpoint()
     }
 
     /// Reads the list of tables, indexes, views, and triggers.
     pub fn schema(&self) -> Result<Vec<SchemaObject>> {
         let mut objects = Vec::new();
-        let mut cursor = TableCursor::new(&self.pager, PageNo::FIRST);
+        let mut cursor = TableCursor::with_snapshot(self.pager.snapshot()?, PageNo::FIRST);
         cursor.first()?;
         while let Some(record) = cursor.record()? {
             objects.push(SchemaObject::from_row(record::decode(&record)?)?);
@@ -163,8 +228,9 @@ impl Database {
     /// errors of [`rows`](Self::rows).
     pub fn table(&self, name: &str) -> Result<TableCursor<'_>> {
         let is_name = |known: &str| known.eq_ignore_ascii_case(name);
+        let snapshot = self.pager.snapshot()?;
         if is_name(SCHEMA_TABLE) || is_name(OLD_SCHEMA_TABLE) {
-            return Ok(TableCursor::new(&self.pager, PageNo::FIRST));
+            return Ok(TableCursor::with_snapshot(snapshot, PageNo::FIRST));
         }
         let object = self
             .schema()?
@@ -191,10 +257,11 @@ impl Database {
             (ObjectKind::Table, None) => return Err(Error::Unsupported("the table is virtual")),
             _ => return Err(Error::Unsupported("only tables store rows of their own")),
         };
+        let snapshot = self.pager.snapshot()?;
         let header = PageHeader::parse(root, &self.pager.read_page(root)?)?;
         if !header.kind.is_table() {
             return Err(Error::Unsupported("the table is WITHOUT ROWID"));
         }
-        Ok(TableCursor::new(&self.pager, root))
+        Ok(TableCursor::with_snapshot(snapshot, root))
     }
 }

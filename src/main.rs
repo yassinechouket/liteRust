@@ -12,10 +12,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use literust::btree::TableCursor;
-use literust::format::header::{AutoVacuum, DatabaseHeader, JournalMode, PageSize, TextEncoding};
+use literust::format::header::{AutoVacuum, JournalMode, PageSize, TextEncoding};
 use literust::format::page::{PageHeader, PageKind, PageNo};
 use literust::format::record;
-use literust::pager::{Pager, SideFile};
+use literust::format::wal::{HEADER_LEN, WalHeader};
+use literust::pager::Pager;
 use literust::schema::{ObjectKind, SCHEMA_TABLE};
 use literust::{Database, Error, sql};
 
@@ -29,13 +30,14 @@ Usage:
   literust dump <file.db> <table>          Print the stored values of every row
   literust find <file.db> <table> <rowid>  Search for one row and show the pages on the way
   literust create <file.db>                Create a database without tables
+  literust log <file.db>                   List the frames of the write-ahead log
   literust record <hex bytes>              Decode one record, such as: 04 00 17 01 67 72 61 63 65 55
   literust parse <sql>                     Show SQL with parentheses around every operator
 ";
 
 /// The commands. A file with one of these names needs a path, such as `./info`.
-const COMMANDS: [&str; 7] = [
-    "info", "tables", "dump", "find", "create", "record", "parse",
+const COMMANDS: [&str; 8] = [
+    "info", "tables", "dump", "find", "create", "log", "record", "parse",
 ];
 
 type CliResult = Result<(), Box<dyn StdError>>;
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
         (Some("dump"), [path, table]) => dump(&mut out, Path::new(path), table),
         (Some("find"), [path, table, rowid]) => find(&mut out, Path::new(path), table, rowid),
         (Some("create"), [path]) => create(&mut out, Path::new(path)),
+        (Some("log"), [path]) => log(&mut out, path),
         (Some("record"), hex) if !hex.is_empty() => decode_record(&mut out, hex),
         (Some("parse"), [text]) => parse(&mut out, text),
         // An option such as `--help` is not a file either.
@@ -94,21 +97,12 @@ fn info(out: &mut impl Write, path: &Path) -> CliResult {
     let pager = Pager::open(path)?;
     let root = PageHeader::parse(PageNo::FIRST, &pager.read_page(PageNo::FIRST)?)?;
 
-    describe_header(out, pager.header(), file_len)?;
-    match pager.side_file() {
-        None => {}
-        Some(SideFile::Wal) => {
-            writeln!(
-                out,
-                "note: the -wal file may hold newer changes than these numbers"
-            )?;
-        }
-        Some(SideFile::HotJournal) => {
-            writeln!(
-                out,
-                "note: the -journal file shows an unfinished transaction"
-            )?;
-        }
+    describe_header(out, &pager, file_len)?;
+    if pager.has_hot_journal() {
+        writeln!(
+            out,
+            "note: the -journal file shows an unfinished transaction"
+        )?;
     }
     describe_root(out, &root)?;
     Ok(())
@@ -191,7 +185,7 @@ fn find(out: &mut impl Write, path: &Path, table: &OsStr, rowid: &OsStr) -> CliR
 
 fn create(out: &mut impl Write, path: &Path) -> CliResult {
     let page_size = PageSize::DEFAULT;
-    Pager::create_file(path, page_size)?.commit()?;
+    Pager::create_file(path, page_size)?;
     writeln!(
         out,
         "created a database with 1 page of {} bytes",
@@ -215,7 +209,62 @@ fn write_row(out: &mut impl Write, table: &TableCursor<'_>) -> Result<bool, Box<
     Ok(true)
 }
 
-fn describe_header(out: &mut impl Write, db: &DatabaseHeader, file_len: u64) -> io::Result<()> {
+/// Lists the frames of the log, also those that do not count.
+fn log(out: &mut impl Write, path: &OsStr) -> CliResult {
+    fs::metadata(path)?; // without a database, a missing log means nothing
+    let mut log_path = path.to_owned();
+    log_path.push("-wal");
+    let log = match fs::read(log_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        log => log?,
+    };
+    let header = match log.first_chunk::<HEADER_LEN>() {
+        Some(bytes) => WalHeader::parse(bytes)?,
+        None => None,
+    };
+    let Some(header) = header else {
+        writeln!(out, "the log is empty")?;
+        return Ok(());
+    };
+    line(out, "page size", header.page_size.get())?;
+    line(out, "salt", hex(&header.salt))?;
+    writeln!(out, "\nframe   page  transaction")?;
+    let frames = log[HEADER_LEN..].chunks(header.frame_len());
+    let total = frames.len();
+    let mut checksum = header.to_bytes().1;
+    let mut valid = 0;
+    let mut complete = 0;
+    for bytes in frames.filter(|bytes| bytes.len() == header.frame_len()) {
+        let Some(frame) = header.open_frame(bytes, checksum) else {
+            break;
+        };
+        checksum = frame.checksum;
+        valid += 1;
+        write!(out, "{valid:>5}  {:>5}", frame.page.get())?;
+        if let Some(pages) = frame.commit {
+            complete = valid;
+            write!(out, "  commit, the database has {pages} pages")?;
+        }
+        writeln!(out)?;
+    }
+    if valid > complete {
+        let count = valid - complete;
+        writeln!(out, "frames without a commit, which do not count: {count}")?;
+    }
+    if total > valid {
+        let count = total - valid;
+        writeln!(out, "frames that are damaged, cut, or old: {count}")?;
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digits: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    digits.join(" ")
+}
+
+fn describe_header(out: &mut impl Write, pager: &Pager, file_len: u64) -> io::Result<()> {
+    let db = pager.header();
     let journal = match db.journal_mode {
         JournalMode::Rollback => "rollback journal",
         JournalMode::Wal => "write-ahead log",
@@ -244,7 +293,7 @@ fn describe_header(out: &mut impl Write, db: &DatabaseHeader, file_len: u64) -> 
         "page size",
         format_args!("{} bytes", db.page_size.get()),
     )?;
-    line(out, "pages", db.pages_in_file(file_len))?;
+    line(out, "pages", pager.page_count())?;
     line(out, "free pages", db.freelist_count)?;
     line(
         out,
@@ -252,6 +301,7 @@ fn describe_header(out: &mut impl Write, db: &DatabaseHeader, file_len: u64) -> 
         format_args!("{} bytes per page", db.reserved_space),
     )?;
     line(out, "journal", journal)?;
+    line(out, "log frames", pager.log_frames())?;
     line(out, "text encoding", encoding)?;
     line(out, "auto vacuum", auto_vacuum)?;
     line(out, "change counter", db.change_counter)?;
@@ -311,7 +361,7 @@ fn with_marked_line(text: &str, error: Error) -> Box<dyn StdError> {
 
 /// Starts the shell.
 fn shell(out: &mut impl Write, path: &Path) -> CliResult {
-    // The shell opens the file for each statement. A wrong file should fail before that.
+    // The shell opens the file with the first statement. A wrong file should fail before that.
     Database::open(path)?;
     let stdin = io::stdin();
     let input = if stdin.is_terminal() {

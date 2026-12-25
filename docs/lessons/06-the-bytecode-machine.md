@@ -304,7 +304,7 @@ Now the tests notice 150 of the 152. One of the other two changes nothing that a
 - **An alias of a result column** does not work in `WHERE`. SQLite allows it, standard SQL does not.
 - **The name of a result column** such as `1+2` is the printed tree `(1 + 2)`. SQLite uses the text of the query.
 - **Extreme numbers** can differ in the 17th digit. For very large or small exponents, SQLite calculates with rounded powers of ten. Both texts give back the same number.
-- **Changes during a query.** If another program changes the file while a query runs, the query can return old and new rows together. SQLite uses locks against this, and step 8 adds them.
+- **Changes during a query.** If another program changes the file while a query runs, the query can return old and new rows together. Step 8 solves this with snapshots.
 - **Rare names and defaults.** For rows from before an `ADD COLUMN`, a few unusual defaults differ, such as `TEXT DEFAULT 12345678901234567890`. In a query on `sqlite_schema`, `sqlite_master.name` does not work. An unknown collation is an error in some places where SQLite ignores it.
 - **Only 19 functions exist.** The list is in `function.rs`, and `coalesce`, `ifnull`, and `iif` are in the compiler. For all others, the message is "no such function".
 

@@ -236,7 +236,7 @@ A file can be damaged by a bad disk, or written by an attacker. The tree adds a 
 | A record header claims millions of columns | Each byte of the header becomes a value of 32 bytes | A header has at most 98,307 bytes, as in SQLite |
 | A pointer leads to a page of another kind | Wrong rows | The page type must fit |
 
-Some data is not damaged, but we cannot read it correctly yet. If the `-wal` file has data, newer rows may be there. If a program crashed during a transaction, the database file can hold half of its changes, and the `-journal` file is needed to undo them. liteRust refuses such a database, because an error is better than wrong rows. It also refuses UTF-16 databases and text that is not valid UTF-8.
+Some data is not damaged, but we cannot read it correctly yet. If the `-wal` file has data, newer rows may be there. Step 8 adds this. If a program crashed during a transaction, the database file can hold half of its changes, and the `-journal` file is needed to undo them. liteRust refuses such a database, because an error is better than wrong rows. It also refuses UTF-16 databases and text that is not valid UTF-8.
 
 ## Rust ideas in this step
 

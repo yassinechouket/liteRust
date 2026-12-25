@@ -20,7 +20,7 @@ const MAX_RECORD_LEN: usize = 1_000_000_000;
 ///
 /// # Errors
 ///
-/// After an error, all changes since the last commit are gone.
+/// After an error, all changes since the last commit are gone, or those of the current statement.
 pub fn create(pager: &mut Pager) -> Result<PageNo> {
     all_or_nothing(pager, |pager| {
         let root = pager.allocate_page()?;
@@ -36,7 +36,7 @@ pub fn create(pager: &mut Pager) -> Result<PageNo> {
 /// # Errors
 ///
 /// A split changes several pages, and the first ones are useless without the others. So
-/// after an error, all changes since the last commit are gone.
+/// after an error, all changes since the last commit are gone, or those of the current statement.
 pub fn insert(pager: &mut Pager, root: PageNo, rowid: i64, record: &[u8]) -> Result<bool> {
     all_or_nothing(pager, |pager| {
         if record.len() > MAX_RECORD_LEN {
@@ -69,7 +69,7 @@ pub fn insert(pager: &mut Pager, root: PageNo, rowid: i64, record: &[u8]) -> Res
 ///
 /// # Errors
 ///
-/// After an error, all changes since the last commit are gone.
+/// After an error, all changes since the last commit are gone, or those of the current statement.
 pub fn delete(pager: &mut Pager, root: PageNo, rowid: i64) -> Result<bool> {
     all_or_nothing(pager, |pager| {
         let (ancestors, leaf) = find_leaf(pager, root, rowid)?;
@@ -87,7 +87,7 @@ pub fn delete(pager: &mut Pager, root: PageNo, rowid: i64) -> Result<bool> {
 fn all_or_nothing<T>(pager: &mut Pager, change: impl FnOnce(&mut Pager) -> Result<T>) -> Result<T> {
     let result = change(pager);
     if result.is_err() {
-        pager.rollback();
+        pager.undo();
     }
     result
 }

@@ -35,9 +35,9 @@ pub fn compile(statement: &Statement, schema: &[SchemaObject]) -> Result<Program
             Err(Error::Unsupported("indexes"))
         }
         Statement::DropTable { .. } => Err(Error::Unsupported("DROP TABLE")),
-        Statement::Begin(_) | Statement::Commit | Statement::Rollback => Err(Error::Unsupported(
-            "transactions with more than one statement",
-        )),
+        Statement::Begin(_) | Statement::Commit | Statement::Rollback => {
+            Err(Error::Unsupported("EXPLAIN for a transaction"))
+        }
         Statement::Explain {
             mode: ExplainMode::Bytecode,
             statement,

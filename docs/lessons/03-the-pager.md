@@ -12,7 +12,7 @@ Until now, liteRust only read files, and it read every page from the file each t
 | [`src/pager/freelist.rs`](../../src/pager/freelist.rs) | Allocates and frees pages |
 | [`examples/cache.rs`](../../examples/cache.rs) | Measures the cache |
 
-**Warning:** a commit in this step is not safe against a crash. If the program or the power fails during a commit, the file can be damaged. Step 8 solves that problem.
+**Warning:** a commit in this step is not safe against a crash. If the program or the power fails during a commit, the file can be damaged. Step 8 solves that problem. It moves the writes of a commit into a log, so the order of the writes in this lesson is no longer the one in the code.
 
 ## Try it first
 
@@ -212,7 +212,7 @@ A program that changes a file must understand all of it. These databases can be 
 
 | Database | Why a change would be wrong |
 |----------|-----------------------------|
-| It uses a write-ahead log, or has a `-wal` or `-journal` file with data | Newer pages can be in the other file |
+| It uses a write-ahead log, or has a `-wal` or `-journal` file with data | Newer pages can be in the other file. Since step 8, we can read and write the log |
 | It uses `auto_vacuum` | Special pages store the parent of each page, and we do not update them |
 | A newer version of SQLite marks it as read-only for us | It can have rules that we do not know |
 
@@ -220,7 +220,7 @@ A damaged list of free pages is an error too. `allocate_page` checks each number
 
 ## Rust ideas in this step
 
-**A trait as a border.** `File` has five methods, and the pager knows nothing else about the outside world. The tests use this. Their `TestFile` writes down each operation, and it can fail after any number of writes. You cannot ask a real disk to do that.
+**A trait as a border.** `File` has five methods in this step, and the pager knows nothing else about the outside world. The tests use this. Their `TestFile` writes down each operation, and it can fail after any number of writes. You cannot ask a real disk to do that.
 
 **`&self` to read, `&mut self` to change.** Many cursors can read at the same time, because `read_page` takes `&self`. `change_page` takes `&mut self`, so it does not compile while a cursor is open. "Many readers or one writer" is a famous rule for databases, and it is also the rule of the borrow checker.
 

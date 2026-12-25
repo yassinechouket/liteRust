@@ -1,4 +1,4 @@
-"""Lab for lesson 7: stop a commit of liteRust after each write, and ask SQLite about the file."""
+"""Lab for lesson 7: stop a commit without a log after each write, and ask SQLite about the file."""
 
 import sqlite3
 import subprocess
@@ -35,8 +35,13 @@ def ask_sqlite():
     return count, problem
 
 
-for path in (PATH, STOPPED):
-    path.unlink(missing_ok=True)
+def remove_files():
+    for path in (PATH, STOPPED):
+        for ending in ("", "-wal", "-shm"):
+            path.with_name(path.name + ending).unlink(missing_ok=True)
+
+
+remove_files()
 db = sqlite3.connect(PATH)
 db.execute(f"PRAGMA page_size = {PAGE_SIZE}")
 db.execute("CREATE TABLE fruits(name)")
@@ -52,10 +57,11 @@ subprocess.run(
 after = pages(PATH.read_bytes())
 print(CHANGE)
 
-# A commit first extends the file, and then writes the changed pages from the first to the last.
+# The commit of step 7 extended the file, and then wrote the changed pages in their order.
+# Since step 8, a log prevents all of this. The lab for lesson 8 shows the same change.
 file = before + [bytes(PAGE_SIZE)] * (len(after) - len(before))
 changed = [i for i in range(len(after)) if file[i] != after[i]]
-print(f"the commit writes the pages {[i + 1 for i in changed]}")
+print(f"without a log, the commit writes the pages {[i + 1 for i in changed]}")
 for i in [None, *changed]:
     if i is not None:
         file[i] = after[i]
@@ -64,5 +70,4 @@ for i in [None, *changed]:
     place = "before the first write" if i is None else f"after page {i + 1}"
     print(f"stopped {place}: {count}, check: {problem}")
 
-for path in (PATH, STOPPED):
-    path.unlink()
+remove_files()

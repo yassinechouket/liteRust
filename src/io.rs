@@ -1,11 +1,49 @@
-//! Files that hold a database.
+//! The files that hold a database.
 //!
-//! The pager only uses the [`File`] trait. It does not know whether the bytes are on a
-//! disk, in memory, or in a test that makes reads and writes fail.
+//! The pager only uses the traits [`Disk`] and [`File`]. It does not know whether the bytes are
+//! on a real disk, in memory, or in a test that makes reads and writes fail.
 
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Debug;
-use std::fs;
+use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use crate::{Error, Result};
+
+/// The files that belong to one database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileName {
+    /// The database itself.
+    Database,
+    /// The write-ahead log, which ends in `-wal`.
+    Log,
+    /// The rollback journal of SQLite, which ends in `-journal`. We only look at it.
+    Journal,
+    /// The file that a writer locks. It ends in `-shm`, which is also where SQLite puts locks.
+    Lock,
+}
+
+/// A place with the files of one database.
+pub trait Disk: Debug {
+    /// Opens a file, or returns `None` if it does not exist.
+    fn open(&self, name: FileName) -> io::Result<Option<Box<dyn File>>>;
+
+    /// Opens a file, and creates it if it does not exist.
+    fn create(&self, name: FileName) -> io::Result<Box<dyn File>>;
+}
+
+/// How many others can have a lock at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    /// Any number of others can also have a shared lock.
+    Shared,
+    /// Nobody else can have a lock.
+    Exclusive,
+}
 
 /// A file that is read and written at given positions.
 ///
@@ -33,70 +71,313 @@ pub trait File: Debug {
     /// Without this call, the operating system may keep them in memory for a while. They
     /// are then lost if the power fails.
     fn sync(&mut self) -> io::Result<()>;
+
+    /// Returns true if the operating system does not let us write.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// Locks the whole file, or returns false if somebody else has a lock that forbids it.
+    ///
+    /// A lock belongs to an open file. Two connections of one program exclude each other too.
+    fn try_lock(&mut self, lock: Lock) -> io::Result<bool>;
+
+    /// Gives the lock back. Closing the file does the same.
+    fn unlock(&mut self) -> io::Result<()>;
 }
 
-impl File for fs::File {
+/// The files beside a path of the operating system.
+#[derive(Debug)]
+pub(crate) struct RealDisk {
+    path: PathBuf,
+    /// Whether the names of all files are safe on the disk, as far as we know.
+    has_synced_names: Cell<bool>,
+}
+
+impl RealDisk {
+    /// Finds the files for a path, which can be a symbolic link.
+    ///
+    /// Everybody must use the same log, so we look beside the target of a link.
+    pub(crate) fn new(path: &Path) -> Result<Self> {
+        let mut disk = Self {
+            path: path.to_owned(),
+            has_synced_names: Cell::new(false),
+        };
+        if !path.is_symlink() {
+            return Ok(disk);
+        }
+        // On Windows, SQLite looks beside the link.
+        for name in [FileName::Log, FileName::Journal] {
+            if fs::metadata(disk.path(name)).is_ok_and(|file| file.len() > 0) {
+                return Err(Error::Unsupported(
+                    "there is a -wal or -journal file beside the link to the database",
+                ));
+            }
+        }
+        disk.path = fs::canonicalize(path)?;
+        Ok(disk)
+    }
+
+    /// Makes the names of new files safe. On Unix, a sync of the file does not do this.
+    fn sync_names(&self) -> io::Result<()> {
+        if cfg!(unix) && !self.has_synced_names.get() {
+            let directory = match self.path.parent() {
+                Some(directory) if directory != Path::new("") => directory,
+                _ => Path::new("."),
+            };
+            fs::File::open(directory)?.sync_all()?;
+        }
+        self.has_synced_names.set(true);
+        Ok(())
+    }
+
+    fn path(&self, name: FileName) -> PathBuf {
+        let mut path = OsString::from(&self.path);
+        path.push(match name {
+            FileName::Database => "",
+            FileName::Log => "-wal",
+            FileName::Journal => "-journal",
+            FileName::Lock => "-shm",
+        });
+        path.into()
+    }
+}
+
+impl Disk for RealDisk {
+    fn open(&self, name: FileName) -> io::Result<Option<Box<dyn File>>> {
+        let path = self.path(name);
+        let mut is_read_only = false;
+        let mut result = OpenOptions::new().read(true).write(true).open(&path);
+        if let Err(err) = &result
+            && matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            )
+        {
+            is_read_only = true;
+            result = fs::File::open(&path);
+        }
+        match result {
+            Ok(file) => Ok(Some(Box::new(RealFile { file, is_read_only }))),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn create(&self, name: FileName) -> io::Result<Box<dyn File>> {
+        if let Some(file) = self.open(name)? {
+            // Another program can have created it, and stopped before it made the name safe.
+            self.sync_names()?;
+            return Ok(file);
+        }
+        self.has_synced_names.set(false);
+        let path = self.path(name);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let file = options.open(&path)?;
+        self.sync_names()?;
+        Ok(Box::new(RealFile {
+            file,
+            is_read_only: false,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct RealFile {
+    file: fs::File,
+    is_read_only: bool,
+}
+
+impl File for RealFile {
     fn size(&mut self) -> io::Result<u64> {
-        Ok(self.metadata()?.len())
+        Ok(self.file.metadata()?.len())
     }
 
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        self.seek(SeekFrom::Start(offset))?;
-        self.read_exact(bytes)
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(bytes)
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.seek(SeekFrom::Start(offset))?;
-        self.write_all(bytes)
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(bytes)
     }
 
     fn set_size(&mut self, size: u64) -> io::Result<()> {
-        self.set_len(size)
+        self.file.set_len(size)
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        self.sync_all()
+        self.file.sync_all()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.is_read_only
+    }
+
+    fn try_lock(&mut self, lock: Lock) -> io::Result<bool> {
+        let result = match lock {
+            Lock::Shared => self.file.try_lock_shared(),
+            Lock::Exclusive => self.file.try_lock(),
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(err)) => Err(err),
+        }
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        self.file.unlock()
     }
 }
 
-/// A file that exists only in memory.
+/// Files that exist only in memory. A clone shows the same files.
 #[derive(Debug, Clone, Default)]
+pub struct MemoryDisk {
+    files: Rc<RefCell<BTreeMap<FileName, StoredFile>>>,
+}
+
+#[derive(Debug, Default)]
+struct StoredFile {
+    bytes: Vec<u8>,
+    shared_locks: usize,
+    is_locked: bool,
+}
+
+impl MemoryDisk {
+    /// Returns a disk that has only a database.
+    pub fn with_database(bytes: Vec<u8>) -> Self {
+        let disk = Self::default();
+        disk.write(FileName::Database, bytes);
+        disk
+    }
+
+    /// Returns the content of a file. A missing file is empty.
+    pub fn read(&self, name: FileName) -> Vec<u8> {
+        let files = self.files.borrow();
+        files
+            .get(&name)
+            .map_or_else(Vec::new, |file| file.bytes.clone())
+    }
+
+    /// Replaces the content of a file.
+    pub fn write(&self, name: FileName, bytes: Vec<u8>) {
+        self.files.borrow_mut().entry(name).or_default().bytes = bytes;
+    }
+
+    /// Returns a file, which does not have to exist yet.
+    pub fn file(&self, name: FileName) -> MemoryFile {
+        MemoryFile {
+            disk: self.clone(),
+            name,
+            lock: None,
+        }
+    }
+}
+
+impl Disk for MemoryDisk {
+    fn open(&self, name: FileName) -> io::Result<Option<Box<dyn File>>> {
+        Ok(if self.files.borrow().contains_key(&name) {
+            Some(Box::new(self.file(name)))
+        } else {
+            None
+        })
+    }
+
+    fn create(&self, name: FileName) -> io::Result<Box<dyn File>> {
+        self.files.borrow_mut().entry(name).or_default();
+        Ok(Box::new(self.file(name)))
+    }
+}
+
+/// One file of a [`MemoryDisk`].
+#[derive(Debug)]
 pub struct MemoryFile {
-    /// The content of the file.
-    pub bytes: Vec<u8>,
+    disk: MemoryDisk,
+    name: FileName,
+    lock: Option<Lock>,
+}
+
+impl MemoryFile {
+    fn with_stored<T>(&self, action: impl FnOnce(&mut StoredFile) -> T) -> T {
+        action(self.disk.files.borrow_mut().entry(self.name).or_default())
+    }
+
+    fn with_bytes<T>(&self, action: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+        self.with_stored(|file| action(&mut file.bytes))
+    }
+}
+
+impl Drop for MemoryFile {
+    fn drop(&mut self) {
+        let _ = self.unlock();
+    }
 }
 
 impl File for MemoryFile {
     fn size(&mut self) -> io::Result<u64> {
-        Ok(self.bytes.len() as u64)
+        Ok(self.with_bytes(|stored| stored.len() as u64))
     }
 
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        let stored = usize::try_from(offset)
-            .ok()
-            .and_then(|start| self.bytes.get(start..)?.get(..bytes.len()))
-            .ok_or(ErrorKind::UnexpectedEof)?;
-        bytes.copy_from_slice(stored);
-        Ok(())
+        self.with_bytes(|stored| {
+            let stored = usize::try_from(offset)
+                .ok()
+                .and_then(|start| stored.get(start..)?.get(..bytes.len()))
+                .ok_or(ErrorKind::UnexpectedEof)?;
+            bytes.copy_from_slice(stored);
+            Ok(())
+        })
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let start = usize::try_from(offset).map_err(|_| ErrorKind::FileTooLarge)?;
         let end = start + bytes.len();
-        if end > self.bytes.len() {
-            self.bytes.resize(end, 0);
-        }
-        self.bytes[start..end].copy_from_slice(bytes);
+        self.with_bytes(|stored| {
+            if end > stored.len() {
+                stored.resize(end, 0);
+            }
+            stored[start..end].copy_from_slice(bytes);
+        });
         Ok(())
     }
 
     fn set_size(&mut self, size: u64) -> io::Result<()> {
         let size = usize::try_from(size).map_err(|_| ErrorKind::FileTooLarge)?;
-        self.bytes.resize(size, 0);
+        self.with_bytes(|stored| stored.resize(size, 0));
         Ok(())
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn try_lock(&mut self, lock: Lock) -> io::Result<bool> {
+        debug_assert_eq!(self.lock, None, "a file has only one lock");
+        let is_free = self.with_stored(|file| match lock {
+            Lock::Shared if !file.is_locked => {
+                file.shared_locks += 1;
+                true
+            }
+            Lock::Exclusive if !file.is_locked && file.shared_locks == 0 => {
+                file.is_locked = true;
+                true
+            }
+            _ => false,
+        });
+        self.lock = is_free.then_some(lock);
+        Ok(is_free)
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        let lock = self.lock.take();
+        self.with_stored(|file| match lock {
+            Some(Lock::Shared) => file.shared_locks -= 1,
+            Some(Lock::Exclusive) => file.is_locked = false,
+            None => {}
+        });
         Ok(())
     }
 }

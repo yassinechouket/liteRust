@@ -2,7 +2,7 @@
 
 liteRust is a small SQL database written in Rust to learn how SQLite and [Turso](https://github.com/tursodatabase/turso) work. It uses the real SQLite file format, so real SQLite can check every result.
 
-It is a learning project. Do not store important data in it, and do not change your own databases with it. Until step 8, a crash during a change can damage the file.
+It is a learning project. Do not store important data in it, and do not change your own databases with it. Do not use a file with liteRust and SQLite at the same time.
 
 ## Start here
 
@@ -21,17 +21,19 @@ cargo run -- info file.db
 cargo run -- tables file.db
 cargo run -- dump file.db users
 cargo run -- find file.db users 42
+cargo run -- log file.db
 cargo run -- record 04 00 17 01 67 72 61 63 65 55
 cargo run -- parse "SELECT 1 + 2 * 3"
 cargo test
 ```
 
-- With only a file name, liteRust starts a shell for SQL, such as `SELECT`, `INSERT`, and `CREATE TABLE`. `.help` lists its commands, and `EXPLAIN` shows the program of a statement.
+- With only a file name, liteRust starts a shell for SQL, such as `SELECT`, `INSERT`, `CREATE TABLE`, and `BEGIN`. `.help` lists its commands, and `EXPLAIN` shows the program of a statement.
 - `create` makes a new, empty database. It never overwrites a file.
 - `info` shows the header of a SQLite database.
 - `tables` lists the tables, with the size of their trees.
 - `dump` prints the stored values of every row in a table.
 - `find` searches for one rowid and shows the pages that it visits.
+- `log` lists the pages in the write-ahead log. The log is usually empty when no program uses the database.
 - `record` decodes the bytes of one row.
 - `parse` shows how liteRust understands SQL, with parentheses around every operator.
 
@@ -47,8 +49,8 @@ cargo test
 | 5 | [Parse SQL](docs/lessons/05-parse-sql.md) | Done |
 | 6 | [The bytecode machine](docs/lessons/06-the-bytecode-machine.md) | Done |
 | 7 | [Change data with SQL](docs/lessons/07-change-data-with-sql.md) | Done |
-| 8 | Transactions and recovery | Next |
-| 9 | Indexes and the planner | |
+| 8 | [Transactions and recovery](docs/lessons/08-transactions-and-recovery.md) | Done |
+| 9 | Indexes and the planner | Next |
 | 10 | Sort, group, and join | |
 | 11 | Async I/O and simulation | |
 | 12 | Concurrent writers | |
