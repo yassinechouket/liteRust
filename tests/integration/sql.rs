@@ -4,7 +4,7 @@ use literust::{Error, Value};
 use rusqlite::Connection;
 use rusqlite::types::Value as SqliteValue;
 
-use crate::support::Rng;
+use crate::support::{Rng, random_expr};
 
 /// All keywords of SQLite, from `sqlite3_keyword_name`.
 const KEYWORDS: &str = "ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH \
@@ -286,21 +286,6 @@ const OPERANDS: [&str; 16] = [
     "FALSE",
 ];
 
-/// Appends a random expression with this many levels.
-fn random_expr(rng: &mut Rng, depth: usize, sql: &mut String) {
-    if depth == 0 {
-        sql.push_str(OPERANDS[rng.below(OPERANDS.len())]);
-        return;
-    }
-    for c in SHAPES[rng.below(SHAPES.len())].chars() {
-        match c {
-            '@' => random_expr(rng, depth - 1, sql),
-            '#' => random_expr(rng, 1.min(depth - 1), sql),
-            c => sql.push(c),
-        }
-    }
-}
-
 /// The goal of step 5: our parentheses do not change the meaning of any expression.
 #[test]
 fn parentheses_do_not_change_what_sqlite_computes() {
@@ -309,9 +294,8 @@ fn parentheses_do_not_change_what_sqlite_computes() {
     let mut valid = 0;
     let mut with_result = 0;
     for _ in 0..8_000 {
-        let mut sql = String::new();
         let depth = 1 + rng.below(4);
-        random_expr(&mut rng, depth, &mut sql);
+        let sql = random_expr(&mut rng, depth, &SHAPES, &OPERANDS);
         assert_same_verdict(&db, &format!("SELECT {sql} FROM t"));
         if parse(&format!("SELECT {sql}")).is_err() {
             continue;

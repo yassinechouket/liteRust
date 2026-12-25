@@ -196,10 +196,32 @@ impl Rng {
         z ^ (z >> 31)
     }
 
+    pub fn next_u32(&mut self) -> u32 {
+        u32::try_from(self.next() >> 32).unwrap()
+    }
+
     /// Returns a number from 0 to `limit - 1`.
     pub fn below(&mut self, limit: usize) -> usize {
         usize::try_from(self.next() % limit as u64).unwrap()
     }
+}
+
+/// Returns a random expression with this many levels.
+///
+/// In a shape, `@` stands for any expression and `#` for a small one.
+pub fn random_expr(rng: &mut Rng, depth: usize, shapes: &[&str], operands: &[&str]) -> String {
+    if depth == 0 {
+        return operands[rng.below(operands.len())].to_owned();
+    }
+    let mut sql = String::new();
+    for c in shapes[rng.below(shapes.len())].chars() {
+        match c {
+            '@' => sql += &random_expr(rng, depth - 1, shapes, operands),
+            '#' => sql += &random_expr(rng, 1.min(depth - 1), shapes, operands),
+            c => sql.push(c),
+        }
+    }
+    sql
 }
 
 /// A rowid and the values of its row.
@@ -242,7 +264,7 @@ pub fn to_sqlite(value: &Value) -> ValueRef<'_> {
     }
 }
 
-fn from_sqlite(value: ValueRef<'_>) -> Value {
+pub fn from_sqlite(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(n) => Value::Integer(n),

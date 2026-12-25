@@ -19,6 +19,12 @@ pub enum Error {
     Unsupported(&'static str),
     /// The database has no table with this name.
     NoSuchTable(String),
+    /// The query has no table with this column.
+    NoSuchColumn(String),
+    /// There is no function with this name.
+    NoSuchFunction(String),
+    /// The SQL follows the grammar, but it has no result, for example after an overflow.
+    Invalid(String),
     /// The SQL text does not follow the grammar (`SQLITE_ERROR`).
     Syntax {
         /// What is wrong.
@@ -45,6 +51,9 @@ impl fmt::Display for Error {
             Self::Corrupt(why) => write!(f, "database is corrupt: {why}"),
             Self::Unsupported(why) => write!(f, "not supported: {why}"),
             Self::NoSuchTable(name) => write!(f, "no such table: {name}"),
+            Self::NoSuchColumn(name) => write!(f, "no such column: {name}"),
+            Self::NoSuchFunction(name) => write!(f, "no such function: {name}"),
+            Self::Invalid(message) => f.write_str(message),
             Self::Syntax { message, .. } => write!(f, "syntax error: {message}"),
         }
     }

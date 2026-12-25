@@ -482,6 +482,12 @@ fn damage_randomly(seed: u64) -> (u32, u32) {
             file[page * PAGE_SIZE + rng.below(limit)] = rng.next().to_le_bytes()[0];
         }
         db.write(&file);
+        // The result can be anything, because the damage may even change the CREATE TABLE text.
+        if let Ok(db) = Database::open(db.path())
+            && let Ok(rows) = db.query("SELECT rowid, * FROM t WHERE rowid % 2")
+        {
+            rows.for_each(drop);
+        }
         match our_rows(&db, "t") {
             Ok(_) => read += 1,
             Err(_) => rejected += 1,
