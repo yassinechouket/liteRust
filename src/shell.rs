@@ -11,6 +11,7 @@ use crate::{CliResult, with_marked_line};
 
 const HELP: &str = "\
 Write SQL and end it with a semicolon. EXPLAIN shows its program.
+  .checkpoint       Move the changes from the -wal file into the database
   .headers on|off   Show the names of the columns
   .help             Show this text
   .quit             Leave the shell
@@ -31,6 +32,7 @@ pub enum Input {
 pub fn run(path: &Path, mut lines: impl BufRead, out: &mut impl Write, input: Input) -> CliResult {
     let mut shell = Shell {
         path,
+        db: None,
         out,
         show_headers: false,
         failed: 0,
@@ -106,6 +108,9 @@ pub fn run(path: &Path, mut lines: impl BufRead, out: &mut impl Write, input: In
 
 struct Shell<'a, W> {
     path: &'a Path,
+    /// The database stays open, because a transaction can have many statements. It is `None`
+    /// until the first command that needs it.
+    db: Option<Database>,
     out: &'a mut W,
     show_headers: bool,
     /// How many statements had an error.
@@ -128,50 +133,19 @@ impl<W: Write> Shell<'_, W> {
         }
     }
 
-    /// Opens the file again, because another program may have changed it.
-    fn open(&self) -> literust::Result<Database> {
-        Database::open(self.path)
-    }
-
     fn statement(&mut self, text: &str) -> CliResult {
         let statements = sql::parse(text).map_err(|error| with_marked_line(text, error))?;
         for statement in &statements {
-            let mut db = self.open()?;
+            let db = open(&mut self.db, self.path)?;
             if !statement.is_query() {
                 db.change(statement)?;
                 continue;
             }
             let rows = db.run(statement)?;
             if matches!(statement, Statement::Explain { .. }) {
-                self.write_program(rows)?;
+                write_program(self.out, rows)?;
             } else {
-                self.write_rows(rows)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn write_rows(&mut self, rows: Rows<'_>) -> CliResult {
-        if self.show_headers {
-            writeln!(self.out, "{}", rows.columns().join("|"))?;
-        }
-        for row in rows {
-            let row = row?
-                .iter()
-                .map(text_of)
-                .collect::<literust::Result<Vec<_>>>()?;
-            writeln!(self.out, "{}", row.join("|"))?;
-        }
-        Ok(())
-    }
-
-    fn write_program(&mut self, rows: Rows<'_>) -> CliResult {
-        writeln!(self.out, "addr  opcode         operands")?;
-        for row in rows {
-            if let [address, opcode, operands] = row?.as_slice() {
-                let (address, opcode) = (text_of(address)?, text_of(opcode)?);
-                let line = format!("{address:<4}  {opcode:<13}  {}", text_of(operands)?);
-                writeln!(self.out, "{}", line.trim_end())?;
+                write_rows(self.out, rows, self.show_headers)?;
             }
         }
         Ok(())
@@ -183,14 +157,19 @@ impl<W: Write> Shell<'_, W> {
             [".headers", "on"] => self.show_headers = true,
             [".headers", "off"] => self.show_headers = false,
             [".help"] => write!(self.out, "{HELP}")?,
+            [".checkpoint"] => {
+                if !open(&mut self.db, self.path)?.checkpoint()? {
+                    return Err("another program uses the database".into());
+                }
+            }
             [".schema"] => {
-                let schema = self.open()?.schema()?;
+                let schema = open(&mut self.db, self.path)?.schema()?;
                 for sql in schema.iter().filter_map(|object| object.sql.as_ref()) {
                     writeln!(self.out, "{sql};")?;
                 }
             }
             [".tables"] => {
-                for object in self.open()?.schema()? {
+                for object in open(&mut self.db, self.path)?.schema()? {
                     if object.kind == ObjectKind::Table {
                         writeln!(self.out, "{}", object.name)?;
                     }
@@ -200,6 +179,39 @@ impl<W: Write> Shell<'_, W> {
         }
         Ok(())
     }
+}
+
+fn open<'a>(db: &'a mut Option<Database>, path: &Path) -> literust::Result<&'a mut Database> {
+    match db {
+        Some(db) => Ok(db),
+        None => Ok(db.insert(Database::open(path)?)),
+    }
+}
+
+fn write_rows(out: &mut impl Write, rows: Rows<'_>, show_headers: bool) -> CliResult {
+    if show_headers {
+        writeln!(out, "{}", rows.columns().join("|"))?;
+    }
+    for row in rows {
+        let row = row?
+            .iter()
+            .map(text_of)
+            .collect::<literust::Result<Vec<_>>>()?;
+        writeln!(out, "{}", row.join("|"))?;
+    }
+    Ok(())
+}
+
+fn write_program(out: &mut impl Write, rows: Rows<'_>) -> CliResult {
+    writeln!(out, "addr  opcode         operands")?;
+    for row in rows {
+        if let [address, opcode, operands] = row?.as_slice() {
+            let (address, opcode) = (text_of(address)?, text_of(opcode)?);
+            let line = format!("{address:<4}  {opcode:<13}  {}", text_of(operands)?);
+            writeln!(out, "{}", line.trim_end())?;
+        }
+    }
+    Ok(())
 }
 
 /// Returns how the shell shows a value.

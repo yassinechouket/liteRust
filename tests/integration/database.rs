@@ -98,14 +98,13 @@ fn refuses_what_it_cannot_read_correctly() {
 }
 
 #[test]
-fn refuses_a_database_with_changes_in_the_log() {
+fn reads_the_changes_in_the_log() {
     let db = TempDb::create("refuse_wal", "PRAGMA journal_mode = WAL; CREATE TABLE t(a)");
     assert_eq!(our_rows(&db, "t").unwrap().len(), 0);
 
     let conn = db.connect();
     conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
-    let result = our_rows(&db, "t");
-    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    assert_eq!(our_rows(&db, "t").unwrap().len(), 1);
 
     drop(conn); // SQLite moves the changes into the database and deletes the log.
     assert_eq!(our_rows(&db, "t").unwrap().len(), 1);
@@ -178,6 +177,9 @@ fn a_link_does_not_hide_the_log() {
 
     let conn = db.connect();
     conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(our_rows(&link, "t").unwrap().len(), 1);
+
+    fs::write(link.wal_path(), "changes").unwrap();
     let result = our_rows(&link, "t");
     assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
 }

@@ -10,7 +10,7 @@ mod operator;
 mod pattern;
 
 pub use function::Function;
-pub use insn::{Address, CursorId, Insn, Reg};
+pub use insn::{Address, CursorId, Insn, Reg, Undo};
 pub use operator::{Arithmetic, CompareOp, Comparison};
 pub use pattern::PatternKind;
 
@@ -20,7 +20,7 @@ use std::mem;
 use crate::btree::{self, Position};
 use crate::format::page::PageNo;
 use crate::format::record;
-use crate::pager::Pager;
+use crate::pager::{Pager, Snapshot};
 use crate::value::Affinity;
 use crate::{Error, Result, Value};
 
@@ -39,6 +39,12 @@ pub struct Program {
 }
 
 impl Program {
+    /// Returns true if the program can change the database.
+    pub(crate) fn is_change(&self) -> bool {
+        let mut code = self.code.iter();
+        code.any(|insn| matches!(insn, Insn::OpenWrite { .. }))
+    }
+
     /// Returns a program that prints this one, with one row for each instruction.
     ///
     /// So the machine needs no special case for `EXPLAIN`.
@@ -74,15 +80,16 @@ impl Program {
 /// `ResultRow` and pauses there. A large table never has to fit into memory.
 #[derive(Debug)]
 pub struct Rows<'db> {
-    pager: &'db Pager,
+    /// All rows come from this state, even if another connection changes the table.
+    snapshot: Snapshot<'db>,
     machine: Machine,
 }
 
 impl<'db> Rows<'db> {
     /// Starts a program that does not change the database.
-    pub(crate) fn new(pager: &'db Pager, program: Program) -> Self {
+    pub(crate) fn new(snapshot: Snapshot<'db>, program: Program) -> Self {
         Self {
-            pager,
+            snapshot,
             machine: Machine::new(program),
         }
     }
@@ -97,14 +104,20 @@ impl Iterator for Rows<'_> {
     type Item = Result<Vec<Value>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.machine.run(&mut Access::Read(self.pager)).transpose()
+        let mut access = Access::Read(self.snapshot.pager());
+        self.machine.run(&mut access).transpose()
     }
 }
 
-/// Runs a program to its end, and saves its changes. Returns the number of changed rows.
+/// Runs a program to its end. Returns the number of changed rows.
 ///
-/// After an error, the database is as it was before, except for `OR FAIL`.
+/// Outside of a transaction, this also saves the changes. After an error, the database is as it
+/// was before the statement, except for `OR FAIL` and `OR ROLLBACK`.
 pub(crate) fn execute(program: Program, pager: &mut Pager) -> Result<u64> {
+    let is_alone = !pager.in_transaction();
+    if !is_alone {
+        pager.begin_statement();
+    }
     let mut machine = Machine::new(program);
     let result = loop {
         match machine.run(&mut Access::Write(pager)) {
@@ -113,12 +126,17 @@ pub(crate) fn execute(program: Program, pager: &mut Pager) -> Result<u64> {
             Err(error) => break Err(error),
         }
     };
-    if result.is_err() && !machine.keeps_changes {
-        pager.rollback();
-        return result;
+    if result.is_err() {
+        match machine.undo {
+            Undo::Nothing => {}
+            Undo::Statement => pager.undo(),
+            Undo::Transaction => pager.rollback(),
+        }
     }
-    // A commit that fails may already have changed the file. Step 8 solves this.
-    pager.commit().inspect_err(|_| pager.rollback())?;
+    pager.end_statement();
+    if is_alone {
+        pager.commit().inspect_err(|_| pager.rollback())?;
+    }
     result
 }
 
@@ -157,8 +175,8 @@ struct Machine {
     registers: Vec<Value>,
     cursors: Vec<Cursor>,
     changed_rows: u64,
-    /// Whether the changes before an error stay.
-    keeps_changes: bool,
+    /// What an error undoes.
+    undo: Undo,
 }
 
 /// A place in a table or in a list of rows.
@@ -238,7 +256,7 @@ impl Machine {
             registers: vec![Value::Null; program.register_count],
             cursors: Vec::new(),
             changed_rows: 0,
-            keeps_changes: false,
+            undo: Undo::Statement,
             program,
         }
     }
@@ -269,7 +287,7 @@ impl Machine {
                 }
                 Insn::OpenWrite { cursor, root } => {
                     debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
-                    access.pager().check_writable()?;
+                    access.pager_mut().begin_write()?;
                     self.cursors.push(Cursor::table(*root));
                 }
                 Insn::OpenList { cursor } => {
@@ -508,11 +526,8 @@ impl Machine {
                     registers[*dest] = Value::Integer(root.get().into());
                 }
                 Insn::ChangeSchema => access.pager_mut().mark_schema_changed()?,
-                Insn::Fail {
-                    message,
-                    keep_changes,
-                } => {
-                    self.keeps_changes = *keep_changes;
+                Insn::Fail { message, undo } => {
+                    self.undo = *undo;
                     return Err(Error::Constraint(message.clone()));
                 }
                 Insn::Halt => break,

@@ -25,6 +25,8 @@ pub enum Error {
     NoSuchFunction(String),
     /// The SQL follows the grammar, but it has no result, for example after an overflow.
     Invalid(String),
+    /// Another connection uses the database in a way that forbids this (`SQLITE_BUSY`).
+    Locked,
     /// A row breaks a rule of its table, such as `NOT NULL` (`SQLITE_CONSTRAINT`).
     Constraint(String),
     /// The SQL text does not follow the grammar (`SQLITE_ERROR`).
@@ -52,6 +54,7 @@ impl fmt::Display for Error {
             Self::NotADatabase(why) => write!(f, "file is not a database: {why}"),
             Self::Corrupt(why) => write!(f, "database is corrupt: {why}"),
             Self::Unsupported(why) => write!(f, "not supported: {why}"),
+            Self::Locked => f.write_str("database is locked"),
             Self::NoSuchTable(name) => write!(f, "no such table: {name}"),
             Self::NoSuchColumn(name) => write!(f, "no such column: {name}"),
             Self::NoSuchFunction(name) => write!(f, "no such function: {name}"),

@@ -11,7 +11,7 @@ use super::{Compiler, Row, Scope, source_table};
 use crate::schema::SchemaObject;
 use crate::sql::ast::{Delete, Expr, Insert, InsertSource, OnConflict, Update};
 use crate::value::{Affinity, Collation};
-use crate::vdbe::{CompareOp, Comparison, CursorId, Insn, Program, Reg};
+use crate::vdbe::{CompareOp, Comparison, CursorId, Insn, Program, Reg, Undo};
 use crate::{Error, Result, Value};
 
 /// The table that a statement changes, and the registers for one new row.
@@ -423,7 +423,11 @@ impl<'a> Compiler<'a> {
             },
             on_conflict => Insn::Fail {
                 message,
-                keep_changes: on_conflict == OnConflict::Fail,
+                undo: match on_conflict {
+                    OnConflict::Fail => Undo::Nothing,
+                    OnConflict::Rollback => Undo::Transaction,
+                    _ => Undo::Statement,
+                },
             },
         });
     }

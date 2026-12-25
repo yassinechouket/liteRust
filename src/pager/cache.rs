@@ -32,6 +32,9 @@ pub(super) struct PageCache {
     /// Pages that differ from the file. They are not in the queue, so that an eviction
     /// can never lose a change.
     changed: BTreeMap<PageNo, Page>,
+    /// What `changed` had before the current statement, for the pages that this statement
+    /// changes. `None` as a page means that it was not in `changed`.
+    old: Option<BTreeMap<PageNo, Option<Page>>>,
 }
 
 #[derive(Debug)]
@@ -49,6 +52,7 @@ impl PageCache {
             queue: Vec::new(),
             hand: 0,
             changed: BTreeMap::new(),
+            old: None,
         }
     }
 
@@ -76,13 +80,49 @@ impl PageCache {
     /// bytes, and we change a copy.
     pub(super) fn change(&mut self, number: PageNo, page: Page) -> &mut [u8] {
         self.remove_unchanged(number);
+        self.keep_old_page(number);
+        // If `old` also has this page, `make_mut` changes a copy.
         Rc::make_mut(self.changed.entry(number).or_insert(page))
     }
 
     /// Forgets a page and all changes to it.
     pub(super) fn remove(&mut self, number: PageNo) {
         self.remove_unchanged(number);
+        self.keep_old_page(number);
         self.changed.remove(&number);
+    }
+
+    /// Forgets all pages.
+    pub(super) fn clear(&mut self) {
+        *self = Self::new(self.capacity);
+    }
+
+    /// From now on, keeps the old version of each page that changes.
+    pub(super) fn keep_old_pages(&mut self) {
+        self.old = Some(BTreeMap::new());
+    }
+
+    fn keep_old_page(&mut self, number: PageNo) {
+        if let Some(old) = &mut self.old {
+            let page = self.changed.get(&number);
+            old.entry(number).or_insert_with(|| page.cloned());
+        }
+    }
+
+    /// Accepts all changes since [`keep_old_pages`](Self::keep_old_pages).
+    pub(super) fn drop_old_pages(&mut self) {
+        self.old = None;
+    }
+
+    /// Undoes all changes since [`keep_old_pages`](Self::keep_old_pages).
+    pub(super) fn restore_old_pages(&mut self) {
+        for (number, page) in self.old.take().unwrap_or_default() {
+            // The cache has no copy of a changed page, so the next read is right in both cases.
+            match page {
+                Some(page) => self.changed.insert(number, page),
+                None => self.changed.remove(&number),
+            };
+        }
     }
 
     fn remove_unchanged(&mut self, number: PageNo) {
@@ -120,6 +160,7 @@ impl PageCache {
 
     /// Forgets all changed pages, so that the next read gets them from the file.
     pub(super) fn forget_changes(&mut self) {
+        self.old = None;
         self.changed.clear();
     }
 

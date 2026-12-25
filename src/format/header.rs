@@ -88,7 +88,7 @@ pub enum AutoVacuum {
 }
 
 /// The parsed database header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DatabaseHeader {
     /// The size of every page.
     pub page_size: PageSize,

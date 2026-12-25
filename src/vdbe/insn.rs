@@ -168,11 +168,22 @@ pub enum Insn {
     /// Ends the program with an error, because a row breaks a rule.
     Fail {
         message: String,
-        /// Whether the rows that are already changed stay. This is `OR FAIL`.
-        keep_changes: bool,
+        /// Which changes the error undoes.
+        undo: Undo,
     },
     /// Ends the program.
     Halt,
+}
+
+/// How much an error undoes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undo {
+    /// The rows that are already changed stay. This is `OR FAIL`.
+    Nothing,
+    /// The changes of this statement are gone, but not those of the transaction.
+    Statement,
+    /// The whole transaction is gone and ends. This is `OR ROLLBACK`.
+    Transaction,
 }
 
 impl Insn {

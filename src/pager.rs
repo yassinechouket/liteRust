@@ -1,23 +1,28 @@
 //! Gives access to the pages of a database, and keeps the pages in use in memory.
 //!
-//! Changes stay in memory until [`Pager::commit`] writes them into the file. This step
-//! has no protection against a crash during a commit. Step 8 adds it.
+//! Changes stay in memory until [`Pager::commit`] writes them into the log. The log is a second
+//! file, and a crash cannot damage the pages that are already in either of them.
 
 mod cache;
 mod freelist;
+mod transaction;
+mod wal;
 
-use std::cell::RefCell;
-use std::ffi::OsString;
+use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::rc::Rc;
 
+pub use transaction::Snapshot;
+
 use crate::format::header::{self, AutoVacuum, DatabaseHeader, JournalMode, PageSize};
 use crate::format::page::{self, PageKind, PageNo};
-use crate::io::File;
+use crate::io::{Disk, File, FileName, RealDisk};
 use crate::{Error, Result};
 use cache::PageCache;
+use transaction::{Access, Mark};
+use wal::Wal;
 
 /// The cache may use about this many bytes. SQLite has the same default.
 const CACHE_BYTES: u32 = 2000 * 1024;
@@ -27,197 +32,176 @@ const CACHE_BYTES: u32 = 2000 * 1024;
 /// The bytes stay the same for as long as you keep them, even if the page changes.
 pub type Page = Rc<[u8]>;
 
-/// A file beside the database that holds a part of its state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SideFile {
-    /// The `-wal` file has data. It may hold changes that the database lacks.
-    Wal,
-    /// The `-journal` file holds old pages of a transaction that did not finish.
-    HotJournal,
-}
-
 /// How often the pager found a page in the cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     /// The page was in memory.
     pub hits: u64,
-    /// The page had to be read from the file.
+    /// The page had to be read from the log or from the database file.
     pub misses: u64,
 }
 
-/// Gives access to the pages of one database file.
+/// Gives access to the pages of one database.
 ///
 /// Many cursors can read at the same time, because reading needs only `&self`. A change
 /// needs `&mut self`, so the compiler makes sure that no cursor is open during a change.
+///
+/// Other connections can change the files at any time. Take a [`snapshot`](Self::snapshot)
+/// before you read. Without one, you see the pages of the last transaction of this connection,
+/// and nobody makes sure that they are still there.
 #[derive(Debug)]
 pub struct Pager {
     /// Reading a page changes the cache and the position in the file. `RefCell` allows
     /// that with `&self`, and it also stops the pager from being shared between threads.
     state: RefCell<State>,
-    header: DatabaseHeader,
-    page_count: u64,
-    /// The header and the page count after the last commit, or `None` for a new database.
-    committed: Option<(DatabaseHeader, u64)>,
-    side_file: Option<SideFile>,
-    /// True if the operating system does not let us write to the file.
-    is_read_only: bool,
-    commit_state: CommitState,
-}
-
-/// What we know about the content of the file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitState {
-    /// The file has all pages of the last commit.
-    Complete,
-    /// A commit failed. The cache still has all of its pages, so it can run again.
-    Failed,
-    /// The pages of a failed commit are forgotten. Nobody knows what is in the file.
-    Lost,
+    header: Cell<DatabaseHeader>,
+    page_count: Cell<u64>,
 }
 
 #[derive(Debug)]
 struct State {
+    disk: Box<dyn Disk>,
+    /// The database file.
     file: Box<dyn File>,
+    wal: Wal,
     cache: PageCache,
     stats: CacheStats,
+    access: Access,
+    /// How many [`Snapshot`]s exist.
+    readers: usize,
+    /// True between `BEGIN` and `COMMIT`.
+    in_transaction: bool,
+    /// The state after the last commit, or `None` for a new database.
+    committed: Option<Mark>,
+    /// The state before the current statement of a longer transaction.
+    statement: Option<Mark>,
+    condition: Condition,
+    /// This connection has saved something, so it should also clean up.
+    has_committed: bool,
+}
+
+/// Whether we can use the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Condition {
+    Good,
+    /// A `-journal` file holds old pages of a transaction that SQLite did not finish.
+    HotJournal,
+    /// A commit failed, and its frames could not be removed. Nobody knows what is in the log.
+    Lost,
 }
 
 impl Pager {
-    /// Opens a database file, and looks for files beside it.
+    /// Opens a database file and its log.
     ///
-    /// Without the permission to write, the file can still be read. Changes are then an error.
+    /// Without the permission to write, the database can still be read. Changes are then an
+    /// error.
     pub fn open(path: &Path) -> Result<Self> {
-        let (file, is_read_only) = match fs::File::options().read(true).write(true).open(path) {
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                (fs::File::open(path)?, true)
-            }
-            file => (file?, false),
+        Self::new(Box::new(RealDisk::new(path)?))
+    }
+
+    /// Opens a database from any kind of disk.
+    pub fn new(disk: Box<dyn Disk>) -> Result<Self> {
+        let Some(file) = disk.open(FileName::Database)? else {
+            let err = std::io::Error::new(ErrorKind::NotFound, "the database file does not exist");
+            return Err(err.into());
         };
-        let mut pager = Self::with_side_file(Box::new(file), find_side_file(path)?)?;
-        pager.is_read_only = is_read_only;
+        // We do not know the real header yet.
+        let pager = Self::from_parts(disk, file, DatabaseHeader::new(PageSize::DEFAULT));
+        pager.load_header()?;
         Ok(pager)
     }
 
-    /// Reads a database from any kind of file.
-    ///
-    /// The caller must make sure that the file has no `-wal` or `-journal` file with data.
-    pub fn new(file: Box<dyn File>) -> Result<Self> {
-        Self::with_side_file(file, None)
-    }
-
-    /// Starts a new database in a new file.
-    ///
-    /// The file must not exist yet. It stays empty until [`commit`](Self::commit).
+    /// Creates a database without tables in a new file. The file must not exist yet.
     pub fn create_file(path: &Path, page_size: PageSize) -> Result<Self> {
+        let disk = RealDisk::new(path)?;
         // SQLite would copy the old pages from such a file into the new database.
-        if find_side_file(path)?.is_some() {
+        if has_data(&disk, FileName::Log)? || has_hot_journal(&disk)? {
             return Err(Error::Unsupported(
                 "the -wal or -journal file of an older database is in the same place",
             ));
         }
-        let file = fs::File::options()
-            .read(true)
+        fs::File::options()
             .write(true)
             .create_new(true) // never overwrite a file
             .open(path)?;
-        Self::create(Box::new(file), page_size)
+        Self::create(Box::new(disk), page_size)
     }
 
-    /// Starts a new database in an empty file.
+    /// Creates a database without tables in an empty file.
     ///
-    /// The file stays empty until [`commit`](Self::commit).
-    pub fn create(mut file: Box<dyn File>, page_size: PageSize) -> Result<Self> {
+    /// The file is a complete database when this function returns. So the first transaction needs
+    /// no special case. It uses the log, like all others.
+    pub fn create(disk: Box<dyn Disk>, page_size: PageSize) -> Result<Self> {
+        let mut file = disk.create(FileName::Database)?;
         if file.size()? > 0 {
             return Err(Error::Unsupported(
                 "a new database needs an empty file, and this one has data",
             ));
         }
-        let mut pager = Self::from_parts(file, DatabaseHeader::new(page_size), 1, None);
-        pager.start_new_database();
-        Ok(pager)
+        let mut root = vec![0; page_size.get() as usize];
+        page::write(PageNo::FIRST, &mut root, PageKind::TableLeaf, &[]);
+        let header = DatabaseHeader {
+            change_counter: 1,
+            page_count: Some(1),
+            sqlite_version: header::SQLITE_VERSION,
+            journal_mode: JournalMode::Wal,
+            ..DatabaseHeader::new(page_size)
+        };
+        header.write(&mut root);
+        file.write_at(0, &root)?;
+        file.sync()?;
+        drop(file);
+        Self::new(disk)
     }
 
-    fn start_new_database(&mut self) {
-        self.header = DatabaseHeader::new(self.header.page_size);
-        self.page_count = 1;
-        let root = self.insert_new_page(PageNo::FIRST);
-        page::write(PageNo::FIRST, root, PageKind::TableLeaf, &[]);
-    }
-
-    fn with_side_file(mut file: Box<dyn File>, side_file: Option<SideFile>) -> Result<Self> {
-        let file_len = file.size()?;
-        if file_len == 0 {
-            return Err(Error::Unsupported(
-                "the file is empty, which SQLite reads as a database without tables",
-            ));
-        }
-
-        let mut start = [0; header::LEN];
-        file.read_at(0, &mut start)
-            .map_err(|err| match err.kind() {
-                ErrorKind::UnexpectedEof => Error::NotADatabase("it is shorter than 100 bytes"),
-                _ => Error::Io(err),
-            })?;
-        let header = DatabaseHeader::parse(&start)?;
-
-        // A side file can hold the missing pages, or undo the change that needed them.
-        if header.is_truncated(file_len) && side_file.is_none() {
-            return Err(Error::Corrupt(
-                "the file has fewer pages than its header says",
-            ));
-        }
-        let page_count = header.pages_in_file(file_len);
-        let committed = Some((header.clone(), page_count));
-        let mut pager = Self::from_parts(file, header, page_count, side_file);
-        pager.committed = committed;
-        Ok(pager)
-    }
-
-    fn from_parts(
-        file: Box<dyn File>,
-        header: DatabaseHeader,
-        page_count: u64,
-        side_file: Option<SideFile>,
-    ) -> Self {
-        let cache_pages = CACHE_BYTES / header.page_size.get();
+    fn from_parts(disk: Box<dyn Disk>, file: Box<dyn File>, header: DatabaseHeader) -> Self {
         Self {
             state: RefCell::new(State {
+                disk,
                 file,
-                cache: PageCache::new(cache_pages as usize),
+                wal: Wal::default(),
+                cache: PageCache::new((CACHE_BYTES / header.page_size.get()) as usize),
                 stats: CacheStats::default(),
+                access: Access::None,
+                readers: 0,
+                in_transaction: false,
+                committed: None,
+                statement: None,
+                condition: Condition::Good,
+                has_committed: false,
             }),
-            header,
-            page_count,
-            committed: None,
-            side_file,
-            is_read_only: false,
-            commit_state: CommitState::Complete,
+            header: Cell::new(header),
+            page_count: Cell::new(1),
         }
     }
 
     /// Returns the database header.
-    pub fn header(&self) -> &DatabaseHeader {
-        &self.header
+    pub fn header(&self) -> DatabaseHeader {
+        self.header.get()
     }
 
     /// Returns the number of pages in the database.
     pub fn page_count(&self) -> u64 {
-        self.page_count
+        self.page_count.get()
     }
 
     /// Returns the number of bytes on each page, without the reserved space.
     pub(crate) fn page_len(&self) -> usize {
-        self.header.page_size.get() as usize - usize::from(self.header.reserved_space)
+        let header = self.header.get();
+        header.page_size.get() as usize - usize::from(header.reserved_space)
     }
 
-    /// Returns the file beside the database that holds a part of its state, if any.
-    pub fn side_file(&self) -> Option<SideFile> {
-        self.side_file
+    /// Returns the number of frames that the log had when we last looked.
+    pub fn log_frames(&self) -> u64 {
+        self.state.borrow().wal.frames()
+    }
+
+    /// Returns true if SQLite must first undo an unfinished transaction.
+    ///
+    /// The old pages are in a `-journal` file. We cannot read them, so we refuse to read the
+    /// database at all.
+    pub fn has_hot_journal(&self) -> bool {
+        self.state.borrow().condition == Condition::HotJournal
     }
 
     /// Returns how often a page was found in the cache.
@@ -230,20 +214,17 @@ impl Pager {
         self.state.get_mut().cache.set_capacity(pages);
     }
 
-    /// Returns a page from the cache, or reads it from the file.
+    /// Returns a page from the cache, or reads it from the log or the database file.
     ///
     /// # Errors
     ///
-    /// After a failed commit and a [`rollback`](Self::rollback), every call fails.
+    /// Every call fails after a failed commit that could not be undone.
     pub fn read_page(&self, number: PageNo) -> Result<Page> {
-        if self.commit_state == CommitState::Lost {
-            let message = "an earlier commit failed, so the database must be opened again";
-            return Err(Error::Invalid(message.to_owned()));
-        }
-        if u64::from(number.get()) > self.page_count {
+        let mut state = self.state.borrow_mut();
+        state.check_usable()?;
+        if u64::from(number.get()) > self.page_count.get() {
             return Err(Error::Corrupt("a page number is past the end of the file"));
         }
-        let mut state = self.state.borrow_mut();
         if let Some(page) = state.cache.get(number) {
             state.stats.hits += 1;
             return Ok(page);
@@ -252,13 +233,16 @@ impl Pager {
 
         let mut page = self.empty_page();
         let bytes = Rc::make_mut(&mut page);
-        state
-            .file
-            .read_at(self.header.page_size.offset_of(number), bytes)
-            .map_err(|err| match err.kind() {
-                ErrorKind::UnexpectedEof => Error::Corrupt("the file ends inside a page"),
-                _ => Error::Io(err),
-            })?;
+        if !state.wal.read_page(number, 0, bytes)? {
+            let offset = self.header.get().page_size.offset_of(number);
+            state
+                .file
+                .read_at(offset, bytes)
+                .map_err(|err| match err.kind() {
+                    ErrorKind::UnexpectedEof => Error::Corrupt("the file ends inside a page"),
+                    _ => Error::Io(err),
+                })?;
+        }
         state.cache.insert(number, Rc::clone(&page));
         Ok(page)
     }
@@ -267,87 +251,37 @@ impl Pager {
     ///
     /// The database header, in the first 100 bytes of page 1, belongs to the pager. Do not
     /// change it here, because a commit writes the pager's own header.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`begin_write`](Self::begin_write), and those of
+    /// [`read_page`](Self::read_page).
     pub fn change_page(&mut self, number: PageNo) -> Result<&mut [u8]> {
-        self.check_writable()?;
+        self.begin_write()?;
         let page = self.read_page(number)?;
         Ok(self.state.get_mut().cache.change(number, page))
     }
 
-    /// Writes all changes into the file.
-    ///
-    /// # Errors
-    ///
-    /// After an error, the file may have only a part of the changes. The pager still has
-    /// all of them, so you can call this function again.
-    pub fn commit(&mut self) -> Result<()> {
-        if self.state.get_mut().cache.changed().is_empty() {
-            return Ok(());
-        }
-        let mut header = self.header.clone();
-        header.change_counter = header.change_counter.wrapping_add(1);
-        header.page_count = u32::try_from(self.page_count).ok();
-        header.sqlite_version = header::SQLITE_VERSION;
-        header.write(self.change_page(PageNo::FIRST)?);
-
-        self.commit_state = CommitState::Failed; // until the end of this function
-        let file_len = self.page_count * u64::from(header.page_size.get());
-        let State { file, cache, .. } = self.state.get_mut();
-        // Free pages and reserved space are not written, so the file may need to grow.
-        if file.size()? < file_len {
-            file.set_size(file_len)?;
-        }
-        for (number, page) in cache.changed() {
-            file.write_at(header.page_size.offset_of(*number), page)?;
-        }
-        file.sync()?;
-        cache.mark_unchanged();
-        self.commit_state = CommitState::Complete;
-        self.committed = Some((header.clone(), self.page_count));
-        self.header = header;
-        Ok(())
-    }
-
-    /// Forgets all changes since the last commit.
-    ///
-    /// This cannot undo a commit that failed, because the file may already have a part of
-    /// the changes. The pager then refuses all further work. With the old page count, it could
-    /// use a page twice and damage a file that is still good.
-    pub fn rollback(&mut self) {
-        if self.commit_state == CommitState::Failed {
-            self.commit_state = CommitState::Lost;
-        }
-        self.state.get_mut().cache.forget_changes();
-        match self.committed.clone() {
-            Some((header, page_count)) => {
-                self.header = header;
-                self.page_count = page_count;
-            }
-            None => self.start_new_database(),
-        }
-    }
-
     /// Notes that the list of tables has changed, so that other programs read it again.
     pub(crate) fn mark_schema_changed(&mut self) -> Result<()> {
-        self.check_writable()?;
-        self.header.schema_cookie = self.header.schema_cookie.wrapping_add(1);
-        if self.header.schema_format == 0 {
+        self.begin_write()?;
+        let header = self.header.get_mut();
+        header.schema_cookie = header.schema_cookie.wrapping_add(1);
+        if header.schema_format == 0 {
             // The database had no table until now.
-            self.header.schema_format = header::MAX_SCHEMA_FORMAT;
+            header.schema_format = header::MAX_SCHEMA_FORMAT;
         }
         Ok(())
     }
 
-    /// Returns an error if a change could damage this file.
-    pub(crate) fn check_writable(&self) -> Result<()> {
-        let reason = if self.is_read_only {
-            "changing a file without the permission to write"
-        } else if self.header.read_only {
+    /// Returns an error if a change could damage a database like this one.
+    fn check_supports_changes(&self) -> Result<()> {
+        let header = self.header.get();
+        let reason = if header.read_only {
             "a newer version of SQLite allows only reading this file"
-        } else if self.header.journal_mode == JournalMode::Wal || self.side_file.is_some() {
-            "changing a database that uses a -wal or -journal file"
-        } else if self.header.auto_vacuum != AutoVacuum::None {
+        } else if header.auto_vacuum != AutoVacuum::None {
             "changing a database that shrinks by itself (auto_vacuum)"
-        } else if !matches!(self.header.schema_format, 0 | header::MAX_SCHEMA_FORMAT) {
+        } else if !matches!(header.schema_format, 0 | header::MAX_SCHEMA_FORMAT) {
             // Records need the types for 0 and 1, which use no bytes.
             "changing a database with an old schema format"
         } else {
@@ -369,38 +303,70 @@ impl Pager {
     }
 }
 
-fn find_side_file(path: &Path) -> Result<Option<SideFile>> {
-    // For a symbolic link, SQLite looks beside the target on Unix, and beside the
-    // link on Windows. Looking in both places finds every change.
-    let mut paths = vec![path.to_owned()];
-    match fs::canonicalize(path) {
-        Ok(target) => paths.push(target),
-        Err(err) if err.kind() == ErrorKind::NotFound => {} // a file that we will create
-        Err(err) => return Err(err.into()),
-    }
-    for path in paths {
-        let beside = |suffix: &str| {
-            let mut path = OsString::from(&path);
-            path.push(suffix);
-            path
+impl State {
+    /// Reads the header and the number of pages from the newest state.
+    fn read_mark(&mut self) -> Result<Mark> {
+        let file_len = self.file.size()?;
+        if file_len == 0 {
+            return Err(Error::Unsupported(
+                "the file is empty, which SQLite reads as a database without tables",
+            ));
+        }
+        let mut start = [0; header::LEN];
+        if !self.wal.read_page(PageNo::FIRST, 0, &mut start)? {
+            self.file
+                .read_at(0, &mut start)
+                .map_err(|err| match err.kind() {
+                    ErrorKind::UnexpectedEof => Error::NotADatabase("it is shorter than 100 bytes"),
+                    _ => Error::Io(err),
+                })?;
+        }
+        let header = DatabaseHeader::parse(&start)?;
+        let page_count = match self.wal.database_size() {
+            Some((page_size, _)) if page_size != header.page_size => {
+                return Err(Error::Corrupt("the log has pages of another size"));
+            }
+            Some((_, page_count)) => page_count.into(),
+            // A journal can undo the change that needed the missing pages.
+            None if header.is_truncated(file_len) && self.condition == Condition::Good => {
+                return Err(Error::Corrupt(
+                    "the file has fewer pages than its header says",
+                ));
+            }
+            None => header.pages_in_file(file_len),
         };
-        if first_byte(beside("-wal"))?.is_some() {
-            return Ok(Some(SideFile::Wal));
-        }
-        // SQLite ends a transaction by deleting the journal, or by clearing its start.
-        if first_byte(beside("-journal"))?.is_some_and(|byte| byte != 0) {
-            return Ok(Some(SideFile::HotJournal));
-        }
+        Ok(Mark { header, page_count })
     }
-    Ok(None)
+
+    /// Reads the bytes at the end of a page that do not belong to us. A new page has zeros.
+    fn read_reserved(&mut self, header: &DatabaseHeader, number: PageNo) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; header.reserved_space.into()];
+        let page_len = header.page_size.get() as usize - bytes.len();
+        if !self.wal.read_page(number, page_len, &mut bytes)? {
+            let offset = header.page_size.offset_of(number) + page_len as u64;
+            match self.file.read_at(offset, &mut bytes) {
+                Err(err) if err.kind() != ErrorKind::UnexpectedEof => return Err(err.into()),
+                _ => {}
+            }
+        }
+        Ok(bytes)
+    }
 }
 
-/// Returns the first byte of a file, or `None` if the file is missing or empty.
-fn first_byte(path: impl AsRef<Path>) -> Result<Option<u8>> {
+fn has_data(disk: &dyn Disk, name: FileName) -> Result<bool> {
+    Ok(match disk.open(name)? {
+        Some(mut file) => file.size()? > 0,
+        None => false,
+    })
+}
+
+/// SQLite ends a transaction by deleting the journal, or by clearing its start.
+fn has_hot_journal(disk: &dyn Disk) -> Result<bool> {
     let mut byte = [0];
-    match fs::File::open(path) {
-        Ok(mut file) => Ok((file.read(&mut byte)? > 0).then_some(byte[0])),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
+    if let Some(mut file) = disk.open(FileName::Journal)?
+        && file.size()? > 0
+    {
+        file.read_at(0, &mut byte)?;
     }
+    Ok(byte[0] != 0)
 }

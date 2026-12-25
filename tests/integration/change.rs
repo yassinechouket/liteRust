@@ -6,27 +6,28 @@ use literust::{Database, Error, Value};
 use rusqlite::Connection;
 
 use crate::query::{OPERANDS, SHAPES, VALUES, run, sqlite_run};
-use crate::support::{Rng, TempDb, TestFile, assert_healthy, our_rows, random_expr, sqlite_rows};
+use crate::support::{Rng, TempDb, TestDisk, assert_healthy, our_rows, random_expr, sqlite_rows};
 
 /// The same database in both engines. Ours is in memory, and SQLite has a file.
-struct Pair {
-    ours: Database,
-    file: TestFile,
-    conn: Connection,
+pub struct Pair {
+    pub ours: Database,
+    file: TestDisk,
+    pub conn: Connection,
     theirs: TempDb,
 }
 
 impl Pair {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         Self::with_page_size(name, 4096)
     }
 
-    fn with_page_size(name: &str, page_size: usize) -> Self {
+    pub fn with_page_size(name: &str, page_size: usize) -> Self {
         let theirs = TempDb::with_page_size(name, page_size);
-        let file = TestFile::with_bytes(theirs.read());
+        let file = TestDisk::with_database(theirs.read());
         let conn = theirs.connect();
-        // Without this, SQLite waits for the disk after each statement.
-        conn.execute_batch("PRAGMA synchronous = OFF").unwrap();
+        // Without this, SQLite waits for the disk and creates a file for each statement.
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY")
+            .unwrap();
         Self {
             ours: open(&file),
             file,
@@ -37,14 +38,14 @@ impl Pair {
 
     /// Gives our engine a copy of the file from SQLite.
     fn reload(&mut self) {
-        self.file = TestFile::with_bytes(self.theirs.read());
+        self.file = TestDisk::with_database(self.theirs.read());
         self.ours = open(&self.file);
     }
 
     /// Runs one statement in both engines, and asserts that the results are equal.
     ///
     /// Returns the number of changed rows or the message.
-    fn run(&mut self, sql: &str) -> Result<u64, String> {
+    pub fn run(&mut self, sql: &str) -> Result<u64, String> {
         let ours = match self.ours.execute(sql) {
             Err(Error::Unsupported(what)) => panic!("not supported: {what}\n{sql}"),
             result => result.map_err(|error| error.to_string()),
@@ -55,20 +56,20 @@ impl Pair {
     }
 
     /// Runs many statements, which must work.
-    fn run_all(&mut self, sql: &str) {
+    pub fn run_all(&mut self, sql: &str) {
         for statement in literust::sql::parse(sql).unwrap() {
             self.run(&statement.to_string()).unwrap();
         }
     }
 
-    fn assert_same_rows(&self, table: &str, context: &str) {
+    pub fn assert_same_rows(&self, table: &str, context: &str) {
         let sql = format!("SELECT _rowid_, * FROM {table}");
         let expected = sqlite_run(&self.conn, &sql).unwrap();
         assert_eq!(run(&self.ours, &sql).unwrap(), expected, "\n{context}");
     }
 
     /// Compares the stored values, and lets SQLite check our file.
-    fn finish(self, tables: &[&str]) {
+    pub fn finish(self, tables: &[&str]) {
         let Self {
             file, conn, theirs, ..
         } = self;
@@ -76,7 +77,7 @@ impl Pair {
             "{}_ours",
             theirs.path().file_stem().unwrap().to_str().unwrap()
         ));
-        ours.write(&file.bytes());
+        ours.write(&file.saved_bytes());
         assert_healthy(&ours);
         let schema_format = |db: &TempDb| db.read()[44..48].to_vec();
         assert_eq!(schema_format(&ours), schema_format(&theirs));
@@ -97,11 +98,11 @@ impl Pair {
     }
 }
 
-fn open(file: &TestFile) -> Database {
+pub fn open(file: &TestDisk) -> Database {
     Database::new(Pager::new(Box::new(file.clone())).unwrap()).unwrap()
 }
 
-fn sqlite_execute(conn: &Connection, sql: &str) -> Result<u64, String> {
+pub fn sqlite_execute(conn: &Connection, sql: &str) -> Result<u64, String> {
     let count = || -> u32 {
         let sql = "SELECT total_changes()";
         conn.query_row(sql, [], |row| row.get(0)).unwrap()
@@ -588,9 +589,7 @@ fn unsupported_changes_say_what_is_missing() {
         ("CREATE INDEX c ON t(a)", "indexes"),
         ("DROP INDEX x", "indexes"),
         ("DROP TABLE t", "DROP TABLE"),
-        ("BEGIN", "transactions"),
-        ("COMMIT", "transactions"),
-        ("ROLLBACK", "transactions"),
+        ("EXPLAIN BEGIN", "EXPLAIN for a transaction"),
     ] {
         let error = ours.execute(sql).expect_err(sql);
         assert!(matches!(error, Error::Unsupported(_)), "{sql}: {error}");
@@ -639,77 +638,6 @@ fn an_open_connection_sees_our_changes() {
     conn.execute_batch("INSERT INTO b VALUES (7)").unwrap();
     let ours = Database::open(db.path()).unwrap();
     assert_eq!(our_count_of(&ours, "b"), 2);
-}
-
-/// Step 8 fixes this. Until then, the test shows that the danger is real.
-#[test]
-fn a_crash_during_a_commit_can_damage_the_file() {
-    let theirs = TempDb::with_page_size("change_crash", 512);
-    let start = TestFile::with_bytes(theirs.read());
-    open(&start)
-        .execute("CREATE TABLE t(a); INSERT INTO t VALUES (hex('some text for the first row'))")
-        .unwrap();
-    for _ in 0..5 {
-        let sql = "INSERT INTO t SELECT a || rowid FROM t";
-        open(&start).execute(sql).unwrap();
-    }
-    let sql = "INSERT INTO t SELECT a FROM t";
-    let mut damaged = 0;
-    let mut writes = 0;
-    loop {
-        let file = TestFile::with_bytes(start.bytes());
-        file.fail_after(Some(writes));
-        // Dropping the database without another write is what a crash does.
-        if open(&file).execute(sql).is_ok() {
-            break;
-        }
-        theirs.write(&file.bytes());
-        let conn = theirs.connect();
-        let check = sqlite_run(&conn, "PRAGMA integrity_check");
-        damaged += usize::from(check.ok() != Some(vec![vec![Value::Text("ok".to_owned())]]));
-        writes += 1;
-    }
-    assert!(damaged > 3, "{damaged} of {writes}");
-}
-
-/// After a failed commit, nobody knows what the file has. A change with the old page count could
-/// use a page twice, and damage a file that is still good.
-#[test]
-fn a_database_stops_working_after_a_failed_commit() {
-    let theirs = TempDb::with_page_size("change_failed_commit", 512);
-    let file = TestFile::with_bytes(theirs.read());
-    let mut ours = open(&file);
-    ours.execute("CREATE TABLE t(a); INSERT INTO t VALUES (hex('some text for the first row'))")
-        .unwrap();
-    for _ in 0..5 {
-        ours.execute("INSERT INTO t SELECT a FROM t").unwrap();
-    }
-    let start = file.bytes();
-    let writes_before = file.log().len();
-    ours.execute("INSERT INTO t SELECT a FROM t").unwrap();
-    let writes = file.log().len() - writes_before;
-
-    for changes_that_work in 0..writes {
-        let file = TestFile::with_bytes(start.clone());
-        let mut ours = open(&file);
-        file.fail_after(Some(changes_that_work));
-        let error = ours.execute("INSERT INTO t SELECT a FROM t").unwrap_err();
-        assert!(matches!(error, Error::Io(_)), "{error}");
-        file.fail_after(None);
-
-        let after_error = file.bytes();
-        for sql in ["CREATE TABLE u(x)", "DELETE FROM t", "SELECT 1 FROM t"] {
-            let error = ours.execute(sql).unwrap_err().to_string();
-            assert!(error.contains("must be opened again"), "{sql}: {error}");
-        }
-        assert!(file.bytes() == after_error);
-        if changes_that_work + 1 == writes {
-            // Only the last step failed, which waits for the disk. All pages are there.
-            theirs.write(&file.bytes());
-            assert_healthy(&theirs);
-            assert_eq!(our_count(&open(&file)), 64);
-        }
-    }
 }
 
 /// All tables have the same columns, so that every random expression fits to every table.

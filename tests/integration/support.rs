@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use literust::format::page::PageNo;
 use literust::format::record;
-use literust::io::{File, MemoryFile};
+use literust::io::{Disk, File, FileName, Lock, MemoryDisk, MemoryFile};
+use literust::pager::Pager;
 use literust::{Database, Value};
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{Connection, Params};
@@ -97,85 +98,192 @@ pub fn assert_healthy(db: &TempDb) {
     assert_eq!(pragma::<String>(&db.connect(), "integrity_check"), "ok");
 }
 
-/// A file in memory that the test can look into while the pager uses it.
+/// Files in memory that the test can look into while the pager uses them.
 #[derive(Debug, Clone, Default)]
-pub struct TestFile(Rc<RefCell<TestFileState>>);
+pub struct TestDisk(Rc<TestDiskState>);
 
 #[derive(Debug, Default)]
-struct TestFileState {
-    file: MemoryFile,
-    log: Vec<Operation>,
-    /// The number of changes that still work before the file fails.
-    changes_left: Option<usize>,
-    /// The number of reads that still work before the file fails.
-    reads_left: Option<usize>,
+struct TestDiskState {
+    files: MemoryDisk,
+    log: RefCell<Vec<(FileName, Operation)>>,
+    /// The number of changes that still work before the disk fails.
+    changes_left: Cell<Option<usize>>,
+    /// The disk works again after one error.
+    recovers: Cell<bool>,
+    /// The number of reads that still work before the disk fails.
+    reads_left: Cell<Option<usize>>,
+    /// Giving back a lock is an error. Closing the file still works.
+    keeps_locks: Cell<bool>,
+    cannot_open: Cell<bool>,
+    /// Another connection runs this SQL just before somebody opens the file for the write lock.
+    sql_before_lock: RefCell<Option<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
-    Write { offset: u64 },
-    SetSize,
+    Write { offset: u64, bytes: Vec<u8> },
+    SetSize(u64),
     Sync,
 }
 
-impl TestFile {
-    pub fn with_bytes(bytes: Vec<u8>) -> Self {
-        let file = Self::default();
-        file.0.borrow_mut().file.bytes = bytes;
-        file
+impl TestDisk {
+    pub fn with_database(bytes: Vec<u8>) -> Self {
+        let disk = Self::default();
+        disk.0.files.write(FileName::Database, bytes);
+        disk
     }
 
+    /// Returns the database file.
     pub fn bytes(&self) -> Vec<u8> {
-        self.0.borrow().file.bytes.clone()
+        self.0.files.read(FileName::Database)
     }
 
-    pub fn log(&self) -> Vec<Operation> {
-        self.0.borrow().log.clone()
+    /// Replaces the database file, but not its log.
+    pub fn set_bytes(&self, bytes: Vec<u8>) {
+        self.0.files.write(FileName::Database, bytes);
+    }
+
+    /// Returns the database file with all commits, also those that are still in the log.
+    pub fn saved_bytes(&self) -> Vec<u8> {
+        let copy = MemoryDisk::with_database(self.bytes());
+        copy.write(FileName::Log, self.log_bytes());
+        if !self.log_bytes().is_empty() {
+            let mut pager = Pager::new(Box::new(copy.clone())).unwrap();
+            assert!(pager.checkpoint().unwrap());
+        }
+        copy.read(FileName::Database)
+    }
+
+    pub fn log_bytes(&self) -> Vec<u8> {
+        self.0.files.read(FileName::Log)
+    }
+
+    /// Returns all changes of the files, from the oldest to the newest.
+    pub fn operations(&self) -> Vec<(FileName, Operation)> {
+        self.0.log.borrow().clone()
     }
 
     pub fn fail_after(&self, changes: Option<usize>) {
-        self.0.borrow_mut().changes_left = changes;
+        self.0.changes_left.set(changes);
+    }
+
+    pub fn recover_after_error(&self, recovers: bool) {
+        self.0.recovers.set(recovers);
+    }
+
+    pub fn fail_to_unlock(&self, fails: bool) {
+        self.0.keeps_locks.set(fails);
+    }
+
+    pub fn fail_to_open(&self, fails: bool) {
+        self.0.cannot_open.set(fails);
+    }
+
+    /// Lets another connection change the database just before the next one becomes the writer.
+    pub fn run_before_next_lock(&self, sql: &str) {
+        *self.0.sql_before_lock.borrow_mut() = Some(sql.to_owned());
     }
 
     pub fn fail_after_reads(&self, reads: Option<usize>) {
-        self.0.borrow_mut().reads_left = reads;
+        self.0.reads_left.set(reads);
+    }
+}
+
+fn count_down(left: &Cell<Option<usize>>, error: io::ErrorKind) -> io::Result<()> {
+    if let Some(count) = left.get() {
+        left.set(Some(count.checked_sub(1).ok_or(error)?));
+    }
+    Ok(())
+}
+
+impl Disk for TestDisk {
+    fn open(&self, name: FileName) -> io::Result<Option<Box<dyn File>>> {
+        if self.0.cannot_open.get() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let file = self.0.files.open(name)?;
+        Ok(file.map(|_| -> Box<dyn File> { Box::new(self.file(name)) }))
     }
 
-    fn record(&self, operation: Operation) -> io::Result<()> {
-        let mut state = self.0.borrow_mut();
-        if let Some(left) = &mut state.changes_left {
-            *left = left.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
+    fn create(&self, name: FileName) -> io::Result<Box<dyn File>> {
+        if name == FileName::Lock {
+            let sql = self.0.sql_before_lock.borrow_mut().take();
+            if let Some(sql) = sql {
+                let pager = Pager::new(Box::new(self.clone())).unwrap();
+                Database::new(pager).unwrap().execute(&sql).unwrap();
+            }
         }
-        state.log.push(operation);
+        self.0.files.create(name)?;
+        Ok(Box::new(self.file(name)))
+    }
+}
+
+impl TestDisk {
+    fn file(&self, name: FileName) -> TestFile {
+        TestFile {
+            disk: self.clone(),
+            file: self.0.files.file(name),
+            name,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TestFile {
+    disk: TestDisk,
+    file: MemoryFile,
+    name: FileName,
+}
+
+impl TestFile {
+    fn record(&self, operation: Operation) -> io::Result<()> {
+        let state = &self.disk.0;
+        count_down(&state.changes_left, io::ErrorKind::StorageFull).inspect_err(|_| {
+            if state.recovers.get() {
+                state.changes_left.set(None);
+            }
+        })?;
+        state.log.borrow_mut().push((self.name, operation));
         Ok(())
     }
 }
 
 impl File for TestFile {
     fn size(&mut self) -> io::Result<u64> {
-        self.0.borrow_mut().file.size()
+        self.file.size()
     }
 
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        let mut state = self.0.borrow_mut();
-        if let Some(left) = &mut state.reads_left {
-            *left = left.checked_sub(1).ok_or(io::ErrorKind::TimedOut)?;
-        }
-        state.file.read_at(offset, bytes)
+        count_down(&self.disk.0.reads_left, io::ErrorKind::TimedOut)?;
+        self.file.read_at(offset, bytes)
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.record(Operation::Write { offset })?;
-        self.0.borrow_mut().file.write_at(offset, bytes)
+        self.record(Operation::Write {
+            offset,
+            bytes: bytes.to_vec(),
+        })?;
+        self.file.write_at(offset, bytes)
     }
 
     fn set_size(&mut self, size: u64) -> io::Result<()> {
-        self.record(Operation::SetSize)?;
-        self.0.borrow_mut().file.set_size(size)
+        self.record(Operation::SetSize(size))?;
+        self.file.set_size(size)
     }
 
     fn sync(&mut self) -> io::Result<()> {
         self.record(Operation::Sync)
+    }
+
+    fn try_lock(&mut self, lock: Lock) -> io::Result<bool> {
+        self.file.try_lock(lock)
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        if self.disk.0.keeps_locks.get() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.file.unlock()
     }
 }
 
