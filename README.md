@@ -15,6 +15,7 @@ It is a learning project. Do not store important data in it.
 You need Rust 1.89 or later. The tests also need a C compiler, because they build real SQLite.
 
 ```console
+cargo run -- create file.db
 cargo run -- info file.db
 cargo run -- tables file.db
 cargo run -- dump file.db users
@@ -23,6 +24,7 @@ cargo run -- record 04 00 17 01 67 72 61 63 65 55
 cargo test
 ```
 
+- `create` makes a new, empty database. It never overwrites a file.
 - `info` shows the header of a SQLite database.
 - `tables` lists the tables, with the size of their trees.
 - `dump` prints the stored values of every row in a table.
@@ -36,8 +38,8 @@ cargo test
 | 0 | [Plan and big picture](docs/lessons/00-big-picture.md) | Done |
 | 1 | [Bytes on disk](docs/lessons/01-bytes-on-disk.md) | Done |
 | 2 | [Read a B-tree](docs/lessons/02-read-a-b-tree.md) | Done |
-| 3 | The pager | Next |
-| 4 | Write a B-tree | |
+| 3 | [The pager](docs/lessons/03-the-pager.md) | Done |
+| 4 | Write a B-tree | Next |
 | 5 | Parse SQL | |
 | 6 | The bytecode machine | |
 | 7 | Change data with SQL | |

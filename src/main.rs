@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use literust::btree::TableCursor;
-use literust::format::header::{AutoVacuum, DatabaseHeader, JournalMode, TextEncoding};
+use literust::format::header::{AutoVacuum, DatabaseHeader, JournalMode, PageSize, TextEncoding};
 use literust::format::page::{PageHeader, PageKind, PageNo};
 use literust::format::record;
 use literust::pager::{Pager, SideFile};
@@ -23,6 +23,7 @@ Usage:
   literust tables <file.db>                List the tables with the size of their trees
   literust dump <file.db> <table>          Print the stored values of every row
   literust find <file.db> <table> <rowid>  Search for one row and show the pages on the way
+  literust create <file.db>                Create a database without tables
   literust record <hex bytes>              Decode one record, such as: 04 00 17 01 67 72 61 63 65 55
 ";
 
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
         (Some("tables"), [path]) => tables(&mut out, Path::new(path)),
         (Some("dump"), [path, table]) => dump(&mut out, Path::new(path), table),
         (Some("find"), [path, table, rowid]) => find(&mut out, Path::new(path), table, rowid),
+        (Some("create"), [path]) => create(&mut out, Path::new(path)),
         (Some("record"), hex) if !hex.is_empty() => decode_record(&mut out, hex),
         _ => {
             eprint!("{USAGE}");
@@ -168,6 +170,17 @@ fn find(out: &mut impl Write, path: &Path, table: &OsStr, rowid: &OsStr) -> CliR
     let pages: Vec<String> = table.path().map(|page| page.get().to_string()).collect();
     writeln!(out, "pages  {}", pages.join(" -> "))?;
     write_row(out, &table)?;
+    Ok(())
+}
+
+fn create(out: &mut impl Write, path: &Path) -> CliResult {
+    let page_size = PageSize::DEFAULT;
+    Pager::create_file(path, page_size)?.commit()?;
+    writeln!(
+        out,
+        "created a database with 1 page of {} bytes",
+        page_size.get()
+    )?;
     Ok(())
 }
 

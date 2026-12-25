@@ -52,6 +52,8 @@ impl PageKind {
     }
 }
 
+const TABLE_LEAF: u8 = 0x0d;
+
 /// The header of a B-tree page. It uses 8 bytes on a leaf and 12 on an interior page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageHeader {
@@ -74,12 +76,7 @@ impl PageHeader {
     pub fn parse(number: PageNo, page: &[u8]) -> Result<Self> {
         const TOO_SHORT: Error = Error::Corrupt("page is too short for its header");
 
-        // The 100-byte database header comes first on page 1.
-        let start = if number == PageNo::FIRST {
-            header::LEN
-        } else {
-            0
-        };
+        let start = Self::start(number);
         let bytes = page.get(start..).ok_or(TOO_SHORT)?;
 
         let &[
@@ -101,7 +98,7 @@ impl PageHeader {
                 .ok_or(Error::Corrupt("interior page has no right child"))
         };
         let (kind, header_len) = match kind {
-            0x0d => (PageKind::TableLeaf, 8),
+            TABLE_LEAF => (PageKind::TableLeaf, 8),
             0x0a => (PageKind::IndexLeaf, 8),
             0x05 => (
                 PageKind::TableInterior {
@@ -144,6 +141,24 @@ impl PageHeader {
             fragmented_bytes,
             cell_pointers_start,
         })
+    }
+
+    /// Turns a page of zeros into a table leaf without cells.
+    pub fn init_table_leaf(number: PageNo, page: &mut [u8]) {
+        let start = Self::start(number);
+        // The cells will grow from the end of the page towards its start.
+        let content_start = u16::try_from(page.len()).unwrap_or(0); // 0 means 65,536
+        page[start] = TABLE_LEAF;
+        page[start + 5..start + 7].copy_from_slice(&content_start.to_be_bytes());
+    }
+
+    /// Returns the offset of the header. The database header comes first on page 1.
+    fn start(number: PageNo) -> usize {
+        if number == PageNo::FIRST {
+            header::LEN
+        } else {
+            0
+        }
     }
 
     /// Returns the size of the gap between the cell pointers and the cells.

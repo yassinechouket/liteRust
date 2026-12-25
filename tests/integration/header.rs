@@ -9,36 +9,38 @@ fn parse(file: &[u8]) -> literust::Result<DatabaseHeader> {
     DatabaseHeader::parse(file.first_chunk().unwrap())
 }
 
+/// Names and SQL for databases with different headers.
+const SETUPS: [(&str, &str); 11] = [
+    ("defaults", "CREATE TABLE t(a)"),
+    ("page_512", "PRAGMA page_size = 512; CREATE TABLE t(a)"),
+    ("page_65536", "PRAGMA page_size = 65536; CREATE TABLE t(a)"),
+    ("utf16le", "PRAGMA encoding = 'UTF-16le'; CREATE TABLE t(a)"),
+    ("utf16be", "PRAGMA encoding = 'UTF-16be'; CREATE TABLE t(a)"),
+    ("wal", "PRAGMA journal_mode = WAL; CREATE TABLE t(a)"),
+    (
+        "vacuum_full",
+        "PRAGMA auto_vacuum = FULL; CREATE TABLE t(a)",
+    ),
+    (
+        "vacuum_incremental",
+        "PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(a)",
+    ),
+    ("no_table", "PRAGMA user_version = 5"),
+    (
+        "ids",
+        "PRAGMA user_version = -7; PRAGMA application_id = 252006; CREATE TABLE t(a);
+             PRAGMA schema_version = -5",
+    ),
+    (
+        "free_pages",
+        "CREATE TABLE t(a); CREATE TABLE big(a);
+             INSERT INTO big VALUES (zeroblob(50000)); DROP TABLE big",
+    ),
+];
+
 #[test]
 fn fields_match_the_pragmas_of_sqlite() {
-    let setups = [
-        ("defaults", "CREATE TABLE t(a)"),
-        ("page_512", "PRAGMA page_size = 512; CREATE TABLE t(a)"),
-        ("page_65536", "PRAGMA page_size = 65536; CREATE TABLE t(a)"),
-        ("utf16le", "PRAGMA encoding = 'UTF-16le'; CREATE TABLE t(a)"),
-        ("utf16be", "PRAGMA encoding = 'UTF-16be'; CREATE TABLE t(a)"),
-        ("wal", "PRAGMA journal_mode = WAL; CREATE TABLE t(a)"),
-        (
-            "vacuum_full",
-            "PRAGMA auto_vacuum = FULL; CREATE TABLE t(a)",
-        ),
-        (
-            "vacuum_incremental",
-            "PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(a)",
-        ),
-        ("no_table", "PRAGMA user_version = 5"),
-        (
-            "ids",
-            "PRAGMA user_version = -7; PRAGMA application_id = 252006; CREATE TABLE t(a);
-             PRAGMA schema_version = -5",
-        ),
-        (
-            "free_pages",
-            "CREATE TABLE t(a); CREATE TABLE big(a);
-             INSERT INTO big VALUES (zeroblob(50000)); DROP TABLE big",
-        ),
-    ];
-    for (name, sql) in setups {
+    for (name, sql) in SETUPS {
         let db = TempDb::create(&format!("fields_{name}"), sql);
         let file = db.read();
         let header = parse(&file).unwrap();
@@ -107,6 +109,23 @@ fn fields_match_the_pragmas_of_sqlite() {
             JournalMode::Wal => "wal",
         };
         assert_eq!(journal, pragma::<String>(&conn, "journal_mode"), "{name}");
+    }
+}
+
+#[test]
+fn a_written_header_has_the_same_bytes_as_in_sqlite() {
+    for (name, sql) in SETUPS {
+        let file = TempDb::create(&format!("write_header_{name}"), sql).read();
+        let mut expected = *file.first_chunk::<100>().unwrap();
+        let mut written = [0xff; 100];
+        for not_parsed in [48..56, 64..68, 72..92] {
+            written[not_parsed.clone()].copy_from_slice(&expected[not_parsed]);
+        }
+        parse(&file).unwrap().write(&mut written);
+        if name == "no_table" {
+            expected[59] = 1; // SQLite writes the encoding with the first table
+        }
+        assert_eq!(written, expected, "{name}");
     }
 }
 

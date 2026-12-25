@@ -4,6 +4,7 @@ pub mod btree;
 mod database;
 mod error;
 pub mod format;
+pub mod io;
 pub mod pager;
 pub mod schema;
 mod value;

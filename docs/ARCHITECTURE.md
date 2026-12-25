@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 and 2 are finished. The modules `format` and `btree` exist today, and `pager` has a first version that only reads.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 3 are finished. The modules `format`, `btree`, `pager`, and `io` exist today. The B-tree can only read, and a commit is not safe against a crash until step 8.
 
 ## Layers
 
@@ -58,6 +58,8 @@ A layer is useful when the layer above it can forget something.
 | `btree` | That pages exist. It sees sorted keys and rows |
 | `vdbe` | How a cursor moves. It sees registers and jumps |
 | `compile` | How SQL was written. It sees a tree |
+
+The pager has two parts of its own. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages.
 
 The pager boundary matters most. In step 3, `commit` writes changed pages into the database file. In step 8, `commit` writes them into the log. The B-tree code does not change.
 
@@ -121,7 +123,7 @@ Use this table to compare each module with the original. The sizes are lines of 
 | `format` | `core/storage/sqlite3_ondisk.rs` | 2,845 |
 | `btree` | `core/storage/btree.rs` | 17,154 |
 | `pager` | `core/storage/pager.rs` | 7,785 |
-| page cache | `core/storage/page_cache.rs` | 2,436 |
+| `pager::cache` | `core/storage/page_cache.rs` | 2,436 |
 | `wal` | `core/storage/wal.rs` | 11,333 |
 | `sql` | `sqlite/parser/src/parser.rs` | 13,332 |
 | `vdbe` | `core/vdbe/execute.rs` | 20,817 |

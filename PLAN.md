@@ -63,6 +63,7 @@ The project has three parts. You can stop after any step and still have somethin
 - **Algorithms.** SIEVE cache eviction, which Turso also uses. The freelist, a linked list of unused pages inside the file.
 - **Command.** `literust create file.db`
 - **Done when.** SQLite opens a database that we created and `PRAGMA integrity_check` returns `ok`. Eviction never loses a changed page.
+- **Limits.** A crash during a commit can damage the file until step 8. The pager refuses to change a database that uses a write-ahead log or `auto_vacuum`.
 
 ### Step 4. Write a B-tree
 
