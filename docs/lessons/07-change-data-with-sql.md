@@ -14,7 +14,7 @@ liteRust now runs `CREATE TABLE`, `INSERT`, `UPDATE`, and `DELETE` on real SQLit
 | [`src/database.rs`](../../src/database.rs) | `execute` for changes, next to `query` for reads |
 | [`tests/integration/change.rs`](../../tests/integration/change.rs) | Runs each statement in both engines |
 | [`labs/lesson07_halloween.py`](../../labs/lesson07_halloween.py) | Shows an `UPDATE` that meets its own changes |
-| [`labs/lesson07_crash.py`](../../labs/lesson07_crash.py) | Stops a commit after each write |
+| [`labs/lesson07_crash.py`](../../labs/lesson07_crash.py) | Shows what a crash does without a log |
 
 ## Try it first
 
@@ -214,15 +214,18 @@ The row holds the text of the statement. It is the only place that knows the col
 A statement changes pages in the cache of the pager, and not in the file. So undoing a statement is easy: the pager forgets the changed pages. The function that decides is short:
 
 ```rust
-if result.is_err() && !machine.keeps_changes {
-	pager.rollback();
-	return result;
+if result.is_err() {
+	match machine.undo {
+		Undo::Nothing => {}
+		Undo::Statement => pager.undo(),
+		Undo::Transaction => pager.rollback(),
+	}
 }
 ```
 
-This is safe against a wrong row. **It is not safe against a crash.** A commit writes one page after the other. If the power fails in between, the file has some new pages and some old ones.
+This is safe against a wrong row. **It is not safe against a crash.** The commit of this step writes one page after the other into the database. If the power fails in between, the file has some new pages and some old ones.
 
-The second lab shows it. It runs a real `UPDATE` with liteRust, and then builds the file as it would look after each write:
+The second lab shows it. It runs a real `UPDATE` with liteRust, and then builds the file as this commit would leave it after each write:
 
 ```console
 python labs/lesson07_crash.py
@@ -230,7 +233,7 @@ python labs/lesson07_crash.py
 
 ```text
 UPDATE fruits SET name = name || ', very ripe' WHERE rowid < 15
-the commit writes the pages [1, 2, 3, 4]
+without a log, the commit writes the pages [1, 2, 3, 4]
 stopped before the first write: 40 rows, check: ok
 stopped after page 1: 40 rows, check: ok
 stopped after page 2: 40 rows, check: Tree 2 page 3 cell 23: Rowid 24 out of order
@@ -240,9 +243,9 @@ stopped after page 4: 40 rows, check: ok
 
 Look at the line for page 3. Eight rows are gone, and the check of SQLite says "ok". The longer names did not fit on page 3, so some rows moved to page 4. The old copy is already overwritten, and the new copy is not written yet. No program can find out later that something is missing.
 
-An error of the disk has the same effect as a crash: some pages are new, and some are old. After such an error, liteRust refuses to use the open database any further, because it no longer knows what is in the file.
+An error of the disk has the same effect as a crash: some pages are new, and some are old. In this step, liteRust then refuses to use the open database any further, because it no longer knows what is in the file.
 
-No clever order of the writes solves this in general. The database must write somewhere else first. That is the write-ahead log, and step 8 builds it.
+No clever order of the writes solves this in general. The database must write somewhere else first. That is the write-ahead log, and [lesson 8](08-transactions-and-recovery.md) builds it.
 
 ## Rust ideas in this step
 
@@ -289,8 +292,6 @@ The machine is the same for both. `Rows` lends it a `Read`, and `execute` lends 
 | `an_error_undoes_only_its_own_statement` | `OR FAIL`, and errors in the middle of a script |
 | `unused_rules_and_values_do_not_matter` | What SQLite does not check and does not calculate |
 | `an_open_connection_sees_our_changes` | The schema cookie |
-| `a_database_stops_working_after_a_failed_commit` | An error of the disk does not lead to more damage |
-| `a_crash_during_a_commit_can_damage_the_file` | The danger is real. Step 8 will turn this test around |
 
 **What the comparison found.** I had read the rules in the manual and in the code of SQLite, and the first run still found four mistakes. The strangest one: SQLite stores the real number -9223372036854775808.0 as an integer, but it does not do this for the same number as a text.
 
@@ -298,7 +299,7 @@ The machine is the same for both. `Rows` lends it a `Read`, and `execute` lends 
 
 **An independent review.** A second reviewer compared about 30,000 more random statements, and then looked for cases that my generator could not make:
 
-- **A failed commit could lead to damage later.** Imagine that the disk reports an error at the very end of a commit. All pages are in the file, but our pager went back to the old number of pages. The next statement used a page that already belonged to the table. Now the database refuses to work after a failed commit, until you open it again.
+- **A failed commit could lead to damage later.** Imagine that the disk reports an error at the very end of a commit. All pages are in the file, but our pager went back to the old number of pages. The next statement used a page that already belonged to the table. The database then refused to work after a failed commit, until you opened it again. Step 8 has a better answer.
 - **`-0.0` was not accepted as a rowid.** SQLite turns it into 0, but only here. The text `'-0.0'` is an error in both engines.
 - **`INTEGER GENERATED ALWAYS PRIMARY KEY`** without an expression is just `INTEGER PRIMARY KEY` for SQLite. We stored the row under the wrong rowid.
 - **`"TEXT" INT` is a text column.** If the first word of a type has quotes, SQLite ignores the rest.
@@ -308,8 +309,7 @@ None of these is likely in practice. But a wrong rowid is silent, and a database
 
 ## What is missing
 
-- **Safety against a crash**, and `BEGIN`, `COMMIT`, and `ROLLBACK`. They come in step 8. Until then, each statement is its own transaction, and `OR ROLLBACK` is the same as `OR ABORT`.
-- **Locks.** If two programs change the file at the same time, they can damage it. Step 8 adds locks.
+- **Safety against a crash**, locks, and `BEGIN`, `COMMIT`, and `ROLLBACK`. Step 8 adds them. Without them, each statement is its own transaction, `OR ROLLBACK` is the same as `OR ABORT`, and two programs can damage the file if they change it at the same time.
 - **Tables with an index or a trigger cannot change.** An index must change together with its table, and step 9 does this. `UNIQUE` and a `PRIMARY KEY` that is not an `INTEGER` need an index too.
 - **`DROP TABLE`, `AUTOINCREMENT`, and `WITHOUT ROWID`** are not supported.
 - **Old files.** A record can store 0 and 1 without any byte, but old versions of SQLite could not read this. Their files have a schema format below 4, and we refuse to change them.

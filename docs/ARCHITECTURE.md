@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 7 are finished. All modules except `wal` exist today. SQL can read and change one table at a time. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 8 are finished. SQL can read and change one table at a time. The B-tree can read and change tables, but not indexes. A commit is safe against a crash.
 
 ## Layers
 
@@ -65,11 +65,24 @@ The compiler has five parts. `compile::table` reads the columns and the rules of
 
 The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. The machine stops at each `ResultRow` and goes on when the caller asks for the next row. For a change, `vdbe::execute` runs the program to its end, and then commits or rolls back. The machine borrows the pager only while it runs. `vdbe::insn` lists the instructions. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
 
-The B-tree has two parts of its own. `btree::write` changes rows, and `btree::balance` splits and merges pages. After an error, they call `Pager::rollback`, so a half-finished split is never committed.
+The B-tree has two parts of its own. `btree::write` changes rows, and `btree::balance` splits and merges pages. After an error, they call `Pager::undo`, so a half-finished split is never committed.
 
-The pager also has two parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages.
+The pager has four parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages. `pager::wal` finds the newest version of a page in the log, and adds new ones. `pager::transaction` decides who may read and write, and holds the locks. The layout of the log is in `format::wal`.
 
-The pager boundary matters most. In step 3, `commit` writes changed pages into the database file. In step 8, `commit` writes them into the log. The B-tree code does not change.
+The pager boundary matters most. In step 3, `commit` wrote changed pages into the database file. Since step 8, it writes them into the log. The B-tree code did not have to change for this.
+
+## Files and locks
+
+`io::Disk` opens the files that belong to one database:
+
+| File | Content |
+|------|---------|
+| `file.db` | The pages as they were at the last checkpoint |
+| `file.db-wal` | The log, with every page that has changed since then |
+| `file.db-shm` | Nothing. A writer locks this file, so there is only one at a time |
+| `file.db-journal` | Old pages of a transaction that SQLite did not finish. We only look whether it is there |
+
+A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-shm`. A checkpoint needs both files for itself, because it changes the database file, and empties the log at the end. [Lesson 8](lessons/08-transactions-and-recovery.md) explains why this is enough.
 
 ## Core types
 
@@ -129,8 +142,11 @@ enum Insn {
 1. `compile` also reads the rules of the table, such as `NOT NULL`, and emits code that checks them.
 2. `vdbe` runs the first loop, which collects the rowids of the right rows in a list.
 3. `vdbe` runs the second loop. For each rowid, it calculates the new row, checks the rules, and gives the record to `btree`.
-4. `btree` changes pages in the cache of the `pager`. The file stays as it was.
-5. At the end, `pager` writes the changed pages into the file. After an error, it forgets them.
+4. `btree` changes pages in the cache of the `pager`. The files stay as they were.
+5. At the end, `pager` adds the changed pages to the log and waits for the disk. After an error, it forgets them.
+6. Later, a checkpoint copies the pages from the log into the database file.
+
+Between steps 2 and 3, the connection takes the lock for writing. Between `BEGIN` and `COMMIT`, step 5 happens only once, at the end.
 
 [Lesson 7](lessons/07-change-data-with-sql.md) explains why there are two loops.
 
@@ -144,7 +160,7 @@ Use this table to compare each module with the original. The sizes are lines of 
 | `btree` | `core/storage/btree.rs` | 17,154 |
 | `pager` | `core/storage/pager.rs` | 7,785 |
 | `pager::cache` | `core/storage/page_cache.rs` | 2,436 |
-| `wal` | `core/storage/wal.rs` | 11,333 |
+| `pager::wal`, `pager::transaction` | `core/storage/wal.rs` | 11,333 |
 | `sql` | `sqlite/parser/src/parser.rs` | 13,332 |
 | `vdbe` | `core/vdbe/execute.rs` | 20,817 |
 | `compile` | `core/translate/` | many files |
@@ -157,4 +173,4 @@ To check a size, clone Turso, check out that commit, and run `wc -l` on the file
 
 - **I/O.** In Turso, storage functions return `IOResult`, which is either `Done(value)` or `IO(completion)`. The caller waits and calls again, so each function must save its progress in a state machine. liteRust blocks until step 11, because the algorithms are easier to read that way.
 - **Balancing.** Turso has a fast path, `balance_quick`, for rows appended at the end of a table. liteRust starts with the general algorithm only.
-- **Concurrency.** Turso supports many connections and, as an experiment, many processes. liteRust supports one process.
+- **Concurrency.** Turso shares the index of the log between its connections. In liteRust, each connection builds its own index from the log file, so many processes work without extra code. This is slower when the log is long.
