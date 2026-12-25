@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 4 are finished. The modules `format`, `btree`, `pager`, and `io` exist today. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 5 are finished. The modules `format`, `btree`, `pager`, `io`, and `sql` exist today. No module runs SQL yet. The B-tree can read and change tables, but not indexes. A commit is not safe against a crash until step 8.
 
 ## Layers
 
@@ -58,6 +58,8 @@ A layer is useful when the layer above it can forget something.
 | `btree` | That pages exist. It sees sorted keys and rows |
 | `vdbe` | How a cursor moves. It sees registers and jumps |
 | `compile` | How SQL was written. It sees a tree |
+
+The SQL layer has four parts. `sql::lexer` splits the text into tokens. `sql::parser` reads statements, and `sql::expression` reads expressions. `sql::print` writes a tree as SQL again. Several spellings give the same tree, so `compile` has fewer cases. The parser does not know which tables exist.
 
 The B-tree has two parts of its own. `btree::write` changes rows, and `btree::balance` splits and merges pages. After an error, they call `Pager::rollback`, so a half-finished split is never committed.
 

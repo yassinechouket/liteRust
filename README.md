@@ -21,6 +21,7 @@ cargo run -- tables file.db
 cargo run -- dump file.db users
 cargo run -- find file.db users 42
 cargo run -- record 04 00 17 01 67 72 61 63 65 55
+cargo run -- parse "SELECT 1 + 2 * 3"
 cargo test
 ```
 
@@ -30,6 +31,7 @@ cargo test
 - `dump` prints the stored values of every row in a table.
 - `find` searches for one rowid and shows the pages that it visits.
 - `record` decodes the bytes of one row.
+- `parse` shows how liteRust understands SQL, with parentheses around every operator.
 
 ## Progress
 
@@ -40,8 +42,8 @@ cargo test
 | 2 | [Read a B-tree](docs/lessons/02-read-a-b-tree.md) | Done |
 | 3 | [The pager](docs/lessons/03-the-pager.md) | Done |
 | 4 | [Write a B-tree](docs/lessons/04-write-a-b-tree.md) | Done |
-| 5 | Parse SQL | Next |
-| 6 | The bytecode machine | |
+| 5 | [Parse SQL](docs/lessons/05-parse-sql.md) | Done |
+| 6 | The bytecode machine | Next |
 | 7 | Change data with SQL | |
 | 8 | Transactions and recovery | |
 | 9 | Indexes and the planner | |

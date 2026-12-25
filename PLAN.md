@@ -76,6 +76,7 @@ The project has three parts. You can stop after any step and still have somethin
 
 - **Build.** A lexer, an abstract syntax tree (AST), and a parser for the statements that later steps need.
 - **Algorithms.** Recursive descent for statements. Pratt parsing for expressions with operator precedence.
+- **Limit.** Valid SQL that no later step needs, such as subqueries, outer joins, and parameters, gives the error "not supported". An expression can have 100 levels.
 - **Command.** `literust parse "SELECT 1 + 2 * 3"`
 - **Done when.** We print an expression with explicit parentheses, SQLite evaluates it, and the result equals the original expression.
 
