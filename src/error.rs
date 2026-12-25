@@ -19,6 +19,22 @@ pub enum Error {
     Unsupported(&'static str),
     /// The database has no table with this name.
     NoSuchTable(String),
+    /// The SQL text does not follow the grammar (`SQLITE_ERROR`).
+    Syntax {
+        /// What is wrong.
+        message: String,
+        /// Where it is wrong, in bytes from the start of the text.
+        position: usize,
+    },
+}
+
+impl Error {
+    pub(crate) fn syntax(message: impl Into<String>, position: usize) -> Self {
+        Self::Syntax {
+            message: message.into(),
+            position,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -29,6 +45,7 @@ impl fmt::Display for Error {
             Self::Corrupt(why) => write!(f, "database is corrupt: {why}"),
             Self::Unsupported(why) => write!(f, "not supported: {why}"),
             Self::NoSuchTable(name) => write!(f, "no such table: {name}"),
+            Self::Syntax { message, .. } => write!(f, "syntax error: {message}"),
         }
     }
 }

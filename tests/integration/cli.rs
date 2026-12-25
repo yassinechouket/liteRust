@@ -279,3 +279,44 @@ fn wrong_arguments_show_the_usage() {
         assert!(output.stderr.starts_with(b"Usage:"), "{args:?}");
     }
 }
+
+#[test]
+fn parse_shows_the_statements_with_parentheses() {
+    let output = literust(&["parse", "SELECT 1 + 2 * 3; commit"]);
+    assert_eq!(stdout(&output), "SELECT (1 + (2 * 3));\nCOMMIT;\n");
+}
+
+#[test]
+fn parse_marks_the_place_of_a_syntax_error() {
+    let output = literust(&["parse", "SELECT a,\n  'é' b c\nFROM t"]);
+    assert_error(
+        &output,
+        "syntax error: expected the end of the statement, but found c\n    'é' b c\n          ^\n",
+    );
+    let output = literust(&["parse", "SELECT\t1 1"]);
+    assert_error(&output, "\n  SELECT\t1 1\n        \t  ^\n");
+    let output = literust(&["parse", "SELECT a REGEXP b"]);
+    assert_error(&output, "not supported: REGEXP and MATCH");
+}
+
+/// The main thread has less stack than the threads of the tests, on Windows only 1 MiB.
+#[test]
+fn the_deepest_expressions_fit_on_the_stack_of_the_program() {
+    for (start, end, most) in [
+        ("(", ")", 99),
+        ("- ", "", 99),
+        ("abs(", ")", 99),
+        ("CASE WHEN ", " THEN 1 END", 99),
+        ("CAST(", " AS TEXT)", 99),
+        // NOT and IN are two levels.
+        ("1 NOT IN (", ")", 49),
+    ] {
+        let sql = |levels| format!("SELECT {}1{}", start.repeat(levels), end.repeat(levels));
+        assert!(stdout(&literust(&["parse", &sql(most)])).starts_with("SELECT "));
+        assert_error(
+            &literust(&["parse", &sql(most + 1)]),
+            "more than 100 levels",
+        );
+        assert_error(&literust(&["parse", &sql(1_000)]), "more than 100 levels");
+    }
+}

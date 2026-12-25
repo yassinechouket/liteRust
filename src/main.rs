@@ -15,7 +15,7 @@ use literust::format::page::{PageHeader, PageKind, PageNo};
 use literust::format::record;
 use literust::pager::{Pager, SideFile};
 use literust::schema::{ObjectKind, SCHEMA_TABLE};
-use literust::{Database, Error};
+use literust::{Database, Error, sql};
 
 const USAGE: &str = "\
 Usage:
@@ -25,6 +25,7 @@ Usage:
   literust find <file.db> <table> <rowid>  Search for one row and show the pages on the way
   literust create <file.db>                Create a database without tables
   literust record <hex bytes>              Decode one record, such as: 04 00 17 01 67 72 61 63 65 55
+  literust parse <sql>                     Show SQL with parentheses around every operator
 ";
 
 type CliResult = Result<(), Box<dyn StdError>>;
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
         (Some("find"), [path, table, rowid]) => find(&mut out, Path::new(path), table, rowid),
         (Some("create"), [path]) => create(&mut out, Path::new(path)),
         (Some("record"), hex) if !hex.is_empty() => decode_record(&mut out, hex),
+        (Some("parse"), [text]) => parse(&mut out, text),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -266,6 +268,32 @@ fn describe_root(out: &mut impl Write, root: &PageHeader) -> io::Result<()> {
 
 fn line(out: &mut impl Write, name: &str, value: impl Display) -> io::Result<()> {
     writeln!(out, "{name:<16}{value}")
+}
+
+fn parse(out: &mut impl Write, text: &OsStr) -> CliResult {
+    let text = text.to_str().ok_or("the SQL is not UTF-8")?;
+    match sql::parse(text) {
+        Ok(statements) => {
+            for statement in statements {
+                writeln!(out, "{statement};")?;
+            }
+            Ok(())
+        }
+        Err(err @ Error::Syntax { position, .. }) => {
+            // Show the line with a mark under the wrong part.
+            let start = text[..position]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            let line = text[start..].lines().next().unwrap_or_default();
+            // A tab has no fixed width, so it must stay a tab.
+            let space: String = text[start..position]
+                .chars()
+                .map(|c| if c == '\t' { '\t' } else { ' ' })
+                .collect();
+            Err(format!("{err}\n  {line}\n  {space}^").into())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn decode_record(out: &mut impl Write, hex: &[&OsStr]) -> CliResult {
