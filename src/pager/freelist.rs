@@ -12,7 +12,7 @@
 //! A trunk page holds the numbers of other free pages, which are called leaves. The
 //! content of a leaf has no meaning, so nobody has to read or write it.
 
-use crate::format::page::PageNo;
+use crate::format::page::{PageNo, read_u32, write_u32};
 use crate::pager::Pager;
 use crate::{Error, Result};
 
@@ -158,12 +158,4 @@ impl Pager {
     fn lock_page(&self) -> u64 {
         LOCK_BYTE / u64::from(self.header.page_size.get()) + 1
     }
-}
-
-fn read_u32(page: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
-}
-
-fn write_u32(page: &mut [u8], at: usize, value: u32) {
-    page[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }

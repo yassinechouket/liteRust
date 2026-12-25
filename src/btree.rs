@@ -9,6 +9,11 @@
 //! An interior cell holds a child and the largest rowid that the child may hold.
 //! Rowids above the last cell are in the right child.
 
+mod balance;
+mod write;
+
+pub use write::{create, delete, insert};
+
 use crate::format::cell::{InteriorCell, LeafCell};
 use crate::format::page::{PageHeader, PageKind, PageNo};
 use crate::pager::{Page, Pager};
@@ -80,13 +85,7 @@ impl<'db> TableCursor<'db> {
     /// Without such a row, the cursor moves to the row with the next larger rowid,
     /// or to no row if all rowids are smaller.
     pub fn seek(&mut self, rowid: i64) -> Result<bool> {
-        self.reset();
-        let mut next = Some(self.root);
-        while let Some(page) = next {
-            let level = self.descend(page)?;
-            level.position = level.node.lower_bound(rowid)?;
-            next = level.node.child(level.position)?;
-        }
+        self.descend_to_leaf(rowid)?;
         // Every row from here on must have at least this rowid.
         self.settle(rowid.checked_sub(1))?;
         Ok(self.rowid == Some(rowid))
@@ -116,14 +115,28 @@ impl<'db> TableCursor<'db> {
         self.rowid = None;
     }
 
+    /// Goes to the leaf for a rowid, and there to the first row that is not smaller.
+    ///
+    /// The position can also be after the last row of the leaf.
+    fn descend_to_leaf(&mut self, rowid: i64) -> Result<()> {
+        self.reset();
+        let mut next = Some(self.root);
+        while let Some(page) = next {
+            let level = self.descend(page)?;
+            level.position = level.node.lower_bound(rowid)?;
+            next = level.node.child(level.position)?;
+        }
+        Ok(())
+    }
+
     /// Reads a page and adds it to the end of the path, at its first position.
     fn descend(&mut self, page: PageNo) -> Result<&mut Level> {
         if self.path.len() == MAX_DEPTH {
             return Err(Error::Corrupt("a table tree is too deep"));
         }
         let node = Node::read(self.pager, page)?;
-        if node.positions() == 0 && !self.path.is_empty() {
-            return Err(Error::Corrupt("a leaf below the root is empty"));
+        if node.cells() == 0 && !self.path.is_empty() {
+            return Err(Error::Corrupt("a page below the root is empty"));
         }
         self.path.push(Level { node, position: 0 });
         Ok(self.path.last_mut().expect("a level was just pushed"))
@@ -154,6 +167,13 @@ impl<'db> TableCursor<'db> {
             }
         }
         Ok(false)
+    }
+}
+
+impl Level {
+    /// Returns true if this is a leaf, and its current row has this rowid.
+    fn has_row(&self, rowid: i64) -> Result<bool> {
+        Ok(self.position < self.node.cells() && self.node.rowid(self.position)? == rowid)
     }
 }
 
@@ -237,6 +257,17 @@ impl Node {
         InteriorCell::parse(self.cell_bytes(index)?)
     }
 
+    /// Returns the bytes of a cell.
+    fn whole_cell(&self, index: usize) -> Result<&[u8]> {
+        let size = match self.right_child() {
+            None => self.leaf_cell(index)?.size,
+            Some(_) => self.interior_cell(index)?.size,
+        };
+        self.cell_bytes(index)?
+            .get(..size)
+            .ok_or(Error::Corrupt("a cell ends after the end of the page"))
+    }
+
     /// Returns the bytes from the start of a cell to the end of the page.
     fn cell_bytes(&self, index: usize) -> Result<&[u8]> {
         let at = self.header.cell_pointers_start + 2 * index;
@@ -250,12 +281,17 @@ impl Node {
     }
 }
 
-/// Joins the parts of a record that are on the leaf and on overflow pages.
-fn read_record(pager: &Pager, cell: &LeafCell<'_>) -> Result<Vec<u8>> {
-    // Without this check, a small file with a loop of pages could use 2 GB of memory.
+/// Without this check, a small file with a loop of pages could use 2 GB of memory.
+fn check_record_len(pager: &Pager, cell: &LeafCell<'_>) -> Result<()> {
     if cell.record_len as u64 > pager.page_count() * u64::from(pager.header().page_size.get()) {
         return Err(Error::Corrupt("a record is larger than the file"));
     }
+    Ok(())
+}
+
+/// Joins the parts of a record that are on the leaf and on overflow pages.
+fn read_record(pager: &Pager, cell: &LeafCell<'_>) -> Result<Vec<u8>> {
+    check_record_len(pager, cell)?;
     let mut record = cell.local.to_vec();
     let mut next = cell.first_overflow_page;
     while record.len() < cell.record_len {

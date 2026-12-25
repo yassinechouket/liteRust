@@ -1,7 +1,12 @@
+use std::cell::RefCell;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use literust::format::page::PageNo;
 use literust::format::record;
+use literust::io::{File, MemoryFile};
 use literust::{Database, Value};
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{Connection, Params};
@@ -81,6 +86,96 @@ impl TempDb {
 impl Drop for TempDb {
     fn drop(&mut self) {
         self.remove_files();
+    }
+}
+
+pub fn number(number: u32) -> PageNo {
+    PageNo::new(number).unwrap()
+}
+
+pub fn assert_healthy(db: &TempDb) {
+    assert_eq!(pragma::<String>(&db.connect(), "integrity_check"), "ok");
+}
+
+/// A file in memory that the test can look into while the pager uses it.
+#[derive(Debug, Clone, Default)]
+pub struct TestFile(Rc<RefCell<TestFileState>>);
+
+#[derive(Debug, Default)]
+struct TestFileState {
+    file: MemoryFile,
+    log: Vec<Operation>,
+    /// The number of changes that still work before the file fails.
+    changes_left: Option<usize>,
+    /// The number of reads that still work before the file fails.
+    reads_left: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Write { offset: u64 },
+    SetSize,
+    Sync,
+}
+
+impl TestFile {
+    pub fn with_bytes(bytes: Vec<u8>) -> Self {
+        let file = Self::default();
+        file.0.borrow_mut().file.bytes = bytes;
+        file
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.0.borrow().file.bytes.clone()
+    }
+
+    pub fn log(&self) -> Vec<Operation> {
+        self.0.borrow().log.clone()
+    }
+
+    pub fn fail_after(&self, changes: Option<usize>) {
+        self.0.borrow_mut().changes_left = changes;
+    }
+
+    pub fn fail_after_reads(&self, reads: Option<usize>) {
+        self.0.borrow_mut().reads_left = reads;
+    }
+
+    fn record(&self, operation: Operation) -> io::Result<()> {
+        let mut state = self.0.borrow_mut();
+        if let Some(left) = &mut state.changes_left {
+            *left = left.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
+        }
+        state.log.push(operation);
+        Ok(())
+    }
+}
+
+impl File for TestFile {
+    fn size(&mut self) -> io::Result<u64> {
+        self.0.borrow_mut().file.size()
+    }
+
+    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        let mut state = self.0.borrow_mut();
+        if let Some(left) = &mut state.reads_left {
+            *left = left.checked_sub(1).ok_or(io::ErrorKind::TimedOut)?;
+        }
+        state.file.read_at(offset, bytes)
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.record(Operation::Write { offset })?;
+        self.0.borrow_mut().file.write_at(offset, bytes)
+    }
+
+    fn set_size(&mut self, size: u64) -> io::Result<()> {
+        self.record(Operation::SetSize)?;
+        self.0.borrow_mut().file.set_size(size)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.record(Operation::Sync)
     }
 }
 
