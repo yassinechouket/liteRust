@@ -28,7 +28,7 @@ const STATEMENTS: [(&str, &str); 25] = [
     ),
     (
         "SELECT ALL a y , count ( * ) FROM t CROSS JOIN u INNER JOIN u AS w ON 1 GROUP BY a , b HAVING count ( DISTINCT b ) > 1",
-        "SELECT a AS y, count(*) FROM t JOIN u JOIN u AS w ON 1 GROUP BY a, b HAVING (count(DISTINCT b) > 1)",
+        "SELECT a AS y, count(*) FROM t CROSS JOIN u JOIN u AS w ON 1 GROUP BY a, b HAVING (count(DISTINCT b) > 1)",
     ),
     (
         "SELECT a FROM t ORDER BY a DESC NULLS LAST , b ASC NULLS FIRST , c LIMIT 10 OFFSET 5",

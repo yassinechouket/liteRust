@@ -4,21 +4,23 @@
 //! to an instruction that does not exist yet. The jump then gets a label, and the label gets its
 //! address later.
 
+mod aggregate;
 mod builder;
 mod change;
 mod create;
 mod expression;
 mod index;
 mod plan;
+mod select;
 mod table;
 
-use builder::{Builder, Label};
+use builder::Builder;
 use index::Index;
 use table::{ColumnRef, Table};
 
 use crate::schema::Schema;
-use crate::sql::ast::{ExplainMode, Expr, ResultColumn, Select, Statement};
-use crate::vdbe::{CursorId, Insn, Program, Reg};
+use crate::sql::ast::{ExplainMode, Expr, Statement};
+use crate::vdbe::{CursorId, Program, Reg};
 use crate::{Error, Result};
 
 /// Compiles a statement.
@@ -29,7 +31,7 @@ use crate::{Error, Result};
 /// a name is unknown.
 pub(crate) fn compile(statement: &Statement, schema: &Schema) -> Result<Program> {
     match statement {
-        Statement::Select(select) => select_program(select, schema),
+        Statement::Select(select) => select::select(select, schema),
         Statement::Insert(insert) => change::insert(insert, schema),
         Statement::Update(update) => change::update(update, schema),
         Statement::Delete(delete) => change::delete(delete, schema),
@@ -56,8 +58,12 @@ pub(crate) fn compile(statement: &Statement, schema: &Schema) -> Result<Program>
 #[derive(Default)]
 struct Compiler<'a> {
     code: Builder,
-    /// The row whose columns an expression can use, if there is one.
-    scope: Option<Scope<'a>>,
+    /// The rows whose columns an expression can use. A join has one for each table.
+    scopes: Vec<Scope<'a>>,
+    /// The columns in each row of the sorter for `GROUP BY`.
+    sorted_columns: Vec<TableColumn>,
+    /// The aggregate functions that have a result, and the registers with the results.
+    aggregates: Vec<(Expr, Reg)>,
 }
 
 /// A row that expressions can use.
@@ -67,6 +73,16 @@ struct Scope<'a> {
     /// The name of the table in this statement, which can be an alias.
     name: &'a str,
     row: Row<'a>,
+    /// This many of the first tables must have their loops outside of the loop for this one.
+    after: usize,
+}
+
+/// A column of one of the tables in a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableColumn {
+    /// The number of the table in the statement.
+    table: usize,
+    column: ColumnRef,
 }
 
 /// Where the values of a row are.
@@ -78,209 +94,9 @@ enum Row<'a> {
     Cursor(CursorId),
     /// The current entry of an index that has all needed columns.
     Entry { cursor: CursorId, index: &'a Index },
-    /// A new row that is not stored yet. The first column is in the register `first`.
+    /// The registers with a new row, or with a row of the current group. The first column is in
+    /// the register `first`.
     Registers { rowid: Reg, first: Reg },
-}
-
-fn check_supported(select: &Select) -> Result<()> {
-    let unsupported = [
-        (select.distinct, "DISTINCT"),
-        (select.from.len() > 1, "a query with more than one table"),
-        (!select.group_by.is_empty(), "GROUP BY"),
-        (select.having.is_some(), "HAVING"),
-        (!select.order_by.is_empty(), "ORDER BY"),
-    ];
-    match unsupported.iter().find(|(is_used, _)| *is_used) {
-        Some((_, what)) => Err(Error::Unsupported(what)),
-        None => Ok(()),
-    }
-}
-
-/// Finds the table after `FROM`, if there is one.
-fn source_table(select: &Select, schema: &Schema) -> Result<Option<Table>> {
-    check_supported(select)?;
-    let from = select.from.first();
-    from.map(|from| Table::find(schema, &from.name)).transpose()
-}
-
-fn select_program(select: &Select, schema: &Schema) -> Result<Program> {
-    let table = source_table(select, schema)?;
-    let mut compiler = Compiler::default();
-    let names = compiler.select(select, table.as_ref(), |start, count| Insn::ResultRow {
-        start,
-        count,
-    })?;
-    compiler.code.emit(Insn::Halt);
-    Ok(compiler.code.finish(names))
-}
-
-/// One column of the result.
-struct OutputColumn<'sql> {
-    name: String,
-    value: ColumnValue<'sql>,
-}
-
-enum ColumnValue<'sql> {
-    Expr(&'sql Expr),
-    /// A column that `*` stands for.
-    Column(ColumnRef),
-}
-
-impl<'a> Compiler<'a> {
-    /// Compiles a query, and returns the names of its columns.
-    ///
-    /// The program has this shape. The parts for `LIMIT` and `OFFSET` are only there if needed.
-    /// `on_row` chooses the instruction for each row, which is usually `ResultRow`.
-    ///
-    /// ```text
-    ///         calculate LIMIT and OFFSET
-    ///         start of the loop, see `for_each_row`
-    ///         SkipRow        jump to `next` for the first rows
-    ///         read columns
-    ///         on_row
-    ///         CountRow       jump to `end` after the last row
-    /// next:   end of the loop
-    /// end:
-    /// ```
-    fn select(
-        &mut self,
-        select: &'a Select,
-        table: Option<&'a Table>,
-        on_row: impl FnOnce(Reg, usize) -> Insn,
-    ) -> Result<Vec<String>> {
-        let end = self.code.label();
-
-        // There is no table yet, so a column in one of these is an error.
-        let limit = match &select.limit {
-            None => None,
-            Some(limit) => {
-                let counter = self.integer(limit)?;
-                self.code.emit(Insn::JumpIf {
-                    reg: counter,
-                    truth: false,
-                    or_null: false,
-                    target: end.address(),
-                });
-                Some(counter)
-            }
-        };
-        let offset = match &select.offset {
-            None => None,
-            Some(offset) => Some(self.integer(offset)?),
-        };
-
-        let from = select.from.first().zip(table);
-        self.scope = from.map(|(from, table)| Scope {
-            table,
-            name: from.alias.as_ref().unwrap_or(&from.name),
-            row: Row::Nowhere,
-        });
-        let columns = self.result_columns(&select.columns)?;
-        let mut used = Vec::new();
-        for column in &columns {
-            match &column.value {
-                ColumnValue::Expr(expr) => self.used_columns(expr, &mut used),
-                ColumnValue::Column(column) => used.push(*column),
-            }
-        }
-
-        let filter = select.filter.as_ref();
-        let body = |compiler: &mut Self, next: Label| {
-            if let Some(counter) = offset {
-                compiler.code.emit(Insn::SkipRow {
-                    counter,
-                    target: next.address(),
-                });
-            }
-            let start = compiler.code.registers(columns.len());
-            for (i, column) in columns.iter().enumerate() {
-                match &column.value {
-                    ColumnValue::Expr(expr) => compiler.value_into(expr, start + i)?,
-                    ColumnValue::Column(column) => compiler.column_into(*column, start + i),
-                }
-            }
-            compiler.code.emit(on_row(start, columns.len()));
-            if let Some(counter) = limit {
-                compiler.code.emit(Insn::CountRow {
-                    counter,
-                    if_done: end.address(),
-                });
-            }
-            Ok(())
-        };
-        if self.scope.is_some() {
-            self.for_each_row(filter, used, None, body)?;
-        } else {
-            self.code.add_to_plan("SCAN CONSTANT ROW".to_owned());
-            let next = self.code.label();
-            if let Some(filter) = filter {
-                self.jump_if(filter, false, true, next)?;
-            }
-            body(self, next)?;
-            self.code.place(next);
-        }
-        self.code.place(end);
-        Ok(columns.into_iter().map(|column| column.name).collect())
-    }
-
-    /// Calculates an integer into a new register, or stops with an error.
-    fn integer(&mut self, expr: &Expr) -> Result<usize> {
-        let reg = self.value(expr)?;
-        self.code.emit(Insn::MustBeInt { reg });
-        Ok(reg)
-    }
-
-    /// Replaces `*` by the columns of the table.
-    fn result_columns<'sql>(
-        &self,
-        columns: &'sql [ResultColumn],
-    ) -> Result<Vec<OutputColumn<'sql>>> {
-        let mut output = Vec::new();
-        for column in columns {
-            match column {
-                ResultColumn::Expr { expr, alias } => output.push(OutputColumn {
-                    name: match alias {
-                        Some(alias) => alias.clone(),
-                        None => self.column_name(expr)?,
-                    },
-                    value: ColumnValue::Expr(expr),
-                }),
-                ResultColumn::AllColumns => {
-                    let scope = self
-                        .scope
-                        .ok_or_else(|| Error::Invalid("no tables specified".to_owned()))?;
-                    self.all_columns(scope.table, &mut output)?;
-                }
-                ResultColumn::TableColumns(name) => match self.scope {
-                    Some(scope) if scope.name.eq_ignore_ascii_case(name) => {
-                        self.all_columns(scope.table, &mut output)?;
-                    }
-                    _ => return Err(Error::NoSuchTable(name.clone())),
-                },
-            }
-        }
-        Ok(output)
-    }
-
-    fn all_columns(&self, table: &Table, output: &mut Vec<OutputColumn<'_>>) -> Result<()> {
-        for column in &table.columns {
-            output.push(OutputColumn {
-                name: column.name.clone(),
-                value: ColumnValue::Column(self.resolve(None, &column.name)?),
-            });
-        }
-        Ok(())
-    }
-
-    /// Returns the name of a result column without `AS`.
-    ///
-    /// A column keeps the name from its table. SQLite uses the text of the query for all other
-    /// expressions. We no longer have this text, so we print the tree.
-    fn column_name(&self, expr: &Expr) -> Result<String> {
-        let (Expr::Column { table, name }, Some(scope)) = (expr, self.scope) else {
-            return Ok(expr.to_string());
-        };
-        let column = self.resolve(table.as_deref(), name)?;
-        Ok(scope.table.name_of(column).to_owned())
-    }
+    /// The current row of the sorter for `GROUP BY`.
+    Sorted { cursor: CursorId },
 }

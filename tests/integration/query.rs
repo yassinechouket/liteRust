@@ -27,7 +27,7 @@ pub fn sqlite_run(conn: &Connection, sql: &str) -> rusqlite::Result<Rows> {
 /// Asserts that both engines give the same rows, or that both give an error.
 ///
 /// Returns the number of rows, or `None` after an error.
-fn assert_same(db: &Database, conn: &Connection, sql: &str) -> Option<usize> {
+pub fn assert_same(db: &Database, conn: &Connection, sql: &str) -> Option<usize> {
     match (run(db, sql), sqlite_run(conn, sql)) {
         (Ok(ours), Ok(expected)) => {
             assert_eq!(ours, expected, "\n{sql}\n{}", listing(db, sql));
@@ -46,7 +46,7 @@ fn is_overflow(message: &str) -> bool {
     message == "integer overflow"
 }
 
-fn listing(db: &Database, sql: &str) -> String {
+pub fn listing(db: &Database, sql: &str) -> String {
     let mut text = String::new();
     for row in run(db, &format!("EXPLAIN {sql}")).unwrap() {
         let [
@@ -273,7 +273,7 @@ pub const SHAPES: [&str; 86] = [
     "min(@, @)",
 ];
 
-fn random_table(name: &str, rng: &mut Rng) -> TempDb {
+pub fn random_table(name: &str, rng: &mut Rng) -> TempDb {
     let db = TempDb::create(name, TABLE);
     let conn = db.connect();
     for i in 0..24 {
@@ -337,7 +337,7 @@ fn random_queries(seed: u64) {
 const NO_TABLES: &str = "PRAGMA user_version = 1";
 
 /// Opens the same file in both engines.
-fn open_both(name: &str, sql: &str) -> (TempDb, Database, Connection) {
+pub fn open_both(name: &str, sql: &str) -> (TempDb, Database, Connection) {
     let db = TempDb::create(name, sql);
     let (ours, conn) = (Database::open(db.path()).unwrap(), db.connect());
     (db, ours, conn)
@@ -789,11 +789,7 @@ fn unsupported_statements_say_what_is_missing() {
     );
     for (sql, what) in [
         ("SELECT DISTINCT a FROM t", "DISTINCT"),
-        ("SELECT 1 FROM t, t AS u", "more than one table"),
-        ("SELECT a FROM t GROUP BY a", "GROUP BY"),
-        ("SELECT a FROM t ORDER BY a", "ORDER BY"),
-        ("SELECT count(*) FROM t", "aggregate functions"),
-        ("SELECT MAX(a) FROM t", "aggregate functions"),
+        ("SELECT count(DISTINCT a) FROM t", "DISTINCT"),
         ("SELECT * FROM v", "views"),
         ("SELECT * FROM d", "virtual"),
         ("SELECT * FROM w", "WITHOUT ROWID"),

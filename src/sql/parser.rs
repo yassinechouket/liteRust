@@ -382,7 +382,8 @@ impl Parser<'_> {
                 &["LEFT", "RIGHT", "FULL", "OUTER", "NATURAL"],
                 "outer joins and natural joins",
             )?;
-            if self.eat_keyword("INNER") || self.eat_keyword("CROSS") {
+            let is_cross = self.eat_keyword("CROSS");
+            if is_cross || self.eat_keyword("INNER") {
                 // SQLite accepts more combinations, such as `INNER NATURAL JOIN`.
                 self.refuse(&NOT_AN_ALIAS, "this kind of join")?;
                 self.expect_keyword("JOIN")?;
@@ -391,6 +392,7 @@ impl Parser<'_> {
             }
             let mut table = self.table_source()?;
             self.refuse(&["USING"], "USING")?;
+            table.is_cross = is_cross;
             table.on = self.optional_expression("ON")?;
             tables.push(table);
         }
@@ -409,6 +411,7 @@ impl Parser<'_> {
         Ok(FromTable {
             name,
             alias,
+            is_cross: false,
             on: None,
         })
     }

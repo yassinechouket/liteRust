@@ -13,6 +13,7 @@
 
 mod balance;
 mod index;
+mod load;
 mod write;
 
 pub use index::IndexCursor;
@@ -20,6 +21,7 @@ pub(crate) use index::{
     IndexPosition, create as create_index, delete as delete_entry, drop as drop_index,
     insert as insert_entry,
 };
+pub(crate) use load::IndexLoader;
 pub use write::{create, delete, insert};
 
 use std::borrow::Cow;

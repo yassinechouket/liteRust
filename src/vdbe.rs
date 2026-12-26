@@ -4,19 +4,20 @@
 //! values, cursors for tables, and one loop that runs one instruction after the other. It does
 //! not know SQL.
 
+mod aggregate;
 mod current;
 mod function;
 mod insn;
 mod operator;
 mod pattern;
 
+pub use aggregate::Aggregate;
 pub use function::Function;
 pub use insn::{Address, CursorId, Insn, Reg, Undo};
 pub use operator::{Arithmetic, CompareOp, Comparison};
 pub use pattern::PatternKind;
 
 use std::cmp::Ordering;
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::iter;
 use std::mem;
 use std::rc::Rc;
@@ -25,9 +26,12 @@ use crate::btree::{self, IndexPosition, Position};
 use crate::format::cell::Payload;
 use crate::format::page::PageNo;
 use crate::format::record;
+use crate::io::random;
 use crate::pager::{Pager, Snapshot};
+use crate::sorter::{NUMBER_LEN, Sorter};
 use crate::value::{Affinity, KeyOrder, ValueRef};
 use crate::{Error, Result, Value};
+use aggregate::Accumulator;
 use current::CurrentRecord;
 
 /// The longest text or blob in bytes, as in SQLite.
@@ -42,6 +46,8 @@ pub struct Program {
     pub columns: Vec<String>,
     /// How many registers the program needs.
     pub register_count: usize,
+    /// How many aggregate functions the program calculates at the same time.
+    pub accumulator_count: usize,
     /// How the program finds its rows, with one text for each table that it reads.
     pub plan: Vec<String>,
 }
@@ -104,6 +110,7 @@ impl Program {
             code,
             columns: columns.iter().map(|&name| name.to_owned()).collect(),
             register_count: columns.len(),
+            accumulator_count: 0,
             plan: Vec::new(),
         }
     }
@@ -208,6 +215,7 @@ struct Machine {
     /// The address of the next instruction. After the end, no instruction has it.
     next: Address,
     registers: Vec<Value>,
+    accumulators: Vec<Accumulator>,
     cursors: Vec<Cursor>,
     changed_rows: u64,
     /// What an error undoes.
@@ -229,6 +237,10 @@ enum Cursor {
     List {
         rows: Vec<Vec<Value>>,
         current: usize,
+    },
+    Sorter {
+        sorter: Sorter,
+        record: CurrentRecord,
     },
 }
 
@@ -274,12 +286,22 @@ impl Cursor {
         }
     }
 
-    /// Returns the root page, or `None` for a list.
+    fn sorter(&mut self) -> &mut Sorter {
+        match self {
+            Self::Sorter { sorter, record } => {
+                record.forget();
+                sorter
+            }
+            _ => panic!("this instruction needs a sorter"),
+        }
+    }
+
+    /// Returns the root page, or `None` for rows that are not in the database.
     fn root(&self) -> Option<PageNo> {
         match self {
             Self::Table { position, .. } => Some(position.root()),
             Self::Index { position, .. } => Some(position.root()),
-            Self::List { .. } => None,
+            Self::List { .. } | Self::Sorter { .. } => None,
         }
     }
 
@@ -288,7 +310,7 @@ impl Cursor {
         match self {
             Self::Table { .. } => self.position().reset(),
             Self::Index { .. } => self.index_position().0.reset(),
-            Self::List { .. } => {}
+            Self::List { .. } | Self::Sorter { .. } => {}
         }
     }
 
@@ -301,6 +323,7 @@ impl Cursor {
                 *current = 0;
                 Ok(!rows.is_empty())
             }
+            Self::Sorter { .. } => self.sorter().first(pager),
         }
     }
 
@@ -313,17 +336,19 @@ impl Cursor {
                 *current += 1;
                 Ok(*current < rows.len())
             }
+            Self::Sorter { .. } => self.sorter().advance(),
         }
     }
 
-    /// Returns the current record of a table or of an index, and its place on the page.
+    /// Returns the current record, and what we know about it.
     fn record(&mut self) -> Result<(Payload<'_>, &mut CurrentRecord)> {
         let (payload, record) = match self {
             Self::Table { position, record } => (position.payload()?, record),
             Self::Index {
                 position, record, ..
             } => (position.payload()?, record),
-            Self::List { .. } => panic!("this instruction needs a tree"),
+            Self::Sorter { sorter, record } => (sorter.record().map(Payload::complete), record),
+            Self::List { .. } => panic!("this instruction needs records"),
         };
         Ok((payload.ok_or_else(|| NO_ROW)?, record))
     }
@@ -374,6 +399,9 @@ impl Machine {
         Self {
             next: 0,
             registers: vec![Value::Null; program.register_count],
+            accumulators: iter::repeat_with(Accumulator::default)
+                .take(program.accumulator_count)
+                .collect(),
             cursors: Vec::new(),
             changed_rows: 0,
             undo: Undo::Statement,
@@ -439,6 +467,38 @@ impl Machine {
                     if let Cursor::List { rows, .. } = &mut self.cursors[*cursor] {
                         rows.sort_unstable_by_key(|row| row[0].to_integer());
                     }
+                }
+                Insn::OpenSorter {
+                    cursor,
+                    order,
+                    limit,
+                    offset,
+                } => {
+                    debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
+                    let number = |reg: &Option<Reg>| reg.map(|reg| registers[reg].to_integer());
+                    let keep = number(limit).filter(|limit| *limit >= 0);
+                    let keep =
+                        keep.map(|limit| limit.saturating_add(number(offset).unwrap_or(0).max(0)));
+                    self.cursors.push(Cursor::Sorter {
+                        sorter: Sorter::new(
+                            Rc::clone(order),
+                            keep.and_then(|keep| usize::try_from(keep).ok()),
+                        ),
+                        record: CurrentRecord::default(),
+                    });
+                }
+                Insn::SorterInsert {
+                    cursor,
+                    key,
+                    key_count,
+                    start,
+                    count,
+                } => {
+                    let key = &registers[*key..key + key_count];
+                    let row = &registers[*start..start + count];
+                    self.cursors[*cursor]
+                        .sorter()
+                        .push(access.pager(), key, row)?;
                 }
                 Insn::Rewind { cursor, if_empty } => {
                     if !self.cursors[*cursor].first(access.pager())? {
@@ -620,6 +680,30 @@ impl Machine {
                     }
                 }
 
+                Insn::AggStep {
+                    aggregate,
+                    accumulator,
+                    start,
+                    count,
+                    collation,
+                    improved,
+                } => {
+                    let state = &mut self.accumulators[*accumulator];
+                    let args = &registers[*start..start + count];
+                    let is_improved = aggregate.step(state, args, *collation)?;
+                    if let Some(improved) = improved {
+                        registers[*improved] = truth_value(Some(is_improved));
+                    }
+                }
+                Insn::AggFinal {
+                    aggregate,
+                    accumulator,
+                    dest,
+                } => {
+                    let state = mem::take(&mut self.accumulators[*accumulator]);
+                    registers[*dest] = aggregate.finish(state)?;
+                }
+
                 Insn::MustBeInt { reg } => {
                     let value = match registers[*reg].clone().with_affinity(Affinity::Numeric) {
                         // Only this instruction accepts -0.0, and not the text '-0.0'.
@@ -725,6 +809,15 @@ impl Machine {
                     let (_, order) = self.cursors[*cursor].index_position();
                     btree::insert_entry(access.pager_mut(), root, order, &entry)?;
                 }
+                Insn::FillIndex {
+                    cursor,
+                    sorter,
+                    conflict,
+                } => {
+                    let root = leave_tree(&mut self.cursors, *cursor);
+                    let entries = self.cursors[*sorter].sorter();
+                    fill_index(access.pager_mut(), root, entries, conflict.as_deref())?;
+                }
                 Insn::IndexDelete { cursor, entry } => {
                     let entry = values_of(registers, entry);
                     let root = leave_tree(&mut self.cursors, *cursor);
@@ -817,6 +910,33 @@ fn first_rowid(value: &Value, after: bool) -> Option<i64> {
     }
 }
 
+/// Builds the tree of an empty index. `conflict` is the error if two entries have the same values.
+fn fill_index(
+    pager: &mut Pager,
+    root: PageNo,
+    entries: &mut Sorter,
+    conflict: Option<&str>,
+) -> Result<()> {
+    let mut loader = btree::IndexLoader::new(root);
+    let mut previous = Vec::new();
+    entries.first(pager)?;
+    while let (Some(key), Some(entry)) = (entries.key(), entries.record()) {
+        if let Some(message) = conflict {
+            // After sorting, equal values are neighbours. Only their rowids are different.
+            let values = &key[..key.len() - NUMBER_LEN];
+            // NULL is not equal to anything, and not even to another NULL.
+            if values == previous && !record::decode(entry)?.contains(&Value::Null) {
+                return Err(Error::Constraint(message.to_owned()));
+            }
+            previous.clear();
+            previous.extend_from_slice(values);
+        }
+        loader.push(pager, entry)?;
+        entries.advance()?;
+    }
+    loader.finish(pager)
+}
+
 /// Counts the entries, and how many different keys there are for each number of columns.
 fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
     let columns = match cursor {
@@ -874,9 +994,7 @@ fn new_rowid(position: &mut Position, pager: &Pager) -> Result<i64> {
     }
     // The largest possible rowid is in use, so SQLite looks for a gap at random places.
     for _ in 0..ATTEMPTS {
-        // The standard library has no random numbers, but it chooses random keys for its hashes.
-        let random = RandomState::new().build_hasher().finish();
-        let rowid = (random >> 2).cast_signed() + 1;
+        let rowid = (random() >> 2).cast_signed() + 1;
         if !position.seek(pager, rowid)? {
             return Ok(rowid);
         }

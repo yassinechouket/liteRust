@@ -3,18 +3,21 @@
 use std::rc::Rc;
 
 use super::expression::has_column;
-use super::index::{Index, IndexColumn, conflict_of, entry_of, key_columns, order_of};
+use super::index::{Index, IndexColumn, conflict_of, key_columns, order_of};
+use super::plan::ROWID_KEY;
+use super::select::Limits;
 use super::table::{Table, type_name};
 use super::{Compiler, Row, Scope};
 use crate::format::page::PageNo;
 use crate::schema::{
     OLD_SCHEMA_TABLE, ObjectKind, SAMPLES_TABLE, SCHEMA_TABLE, STATISTICS_TABLE, Schema,
 };
+use crate::sorter::SortColumn;
 use crate::sql::ast::{
     BinaryOp, ColumnConstraint, CreateIndex, CreateTable, Expr, TableConstraint,
 };
 use crate::value::{KeyOrder, StrictType, unquoted_type};
-use crate::vdbe::{CursorId, Insn, Program, Reg, Undo};
+use crate::vdbe::{CursorId, Insn, Program, Reg};
 use crate::{Error, Result, Value};
 
 /// SQLite has the same limit.
@@ -207,6 +210,9 @@ impl<'a> Compiler<'a> {
     }
 
     /// Adds an entry for each row of the table to a new index.
+    ///
+    /// The entries are sorted first. Without this, each of them would need a search, and they
+    /// would go to pages all over the tree.
     fn fill_index(
         &mut self,
         index: CursorId,
@@ -214,33 +220,34 @@ impl<'a> Compiler<'a> {
         table: &'a Table,
         is_unique: bool,
     ) -> Result<()> {
+        let entry: Vec<IndexColumn> = key.iter().copied().chain([ROWID_KEY]).collect();
+        let order = entry.iter().map(|column| SortColumn {
+            key: column.order(),
+            nulls_first: !column.descending,
+        });
+        let sorter = self.open_sorter(order.collect(), Limits::default());
         let cursor = self.code.cursor();
         let root = table.root;
         self.code.emit(Insn::OpenRead { cursor, root });
-        let rowid = self.code.register();
-        let first = self.code.registers(table.columns.len());
-        let entry = entry_of(key, rowid, first);
+        let first = self.code.registers(entry.len());
         self.for_each(cursor, |compiler, _| {
-            compiler.read_row(table, cursor, key, rowid, first);
-            if is_unique {
-                let is_free = compiler.code.label();
-                compiler.code.emit(Insn::JumpIfUnique {
-                    cursor: index,
-                    key: entry[..key.len()].to_vec(),
-                    target: is_free.address(),
-                });
-                compiler.code.emit(Insn::Fail {
-                    message: conflict_of(key, table),
-                    undo: Undo::Statement,
-                });
-                compiler.code.place(is_free);
-            }
-            compiler.code.emit(Insn::IndexInsert {
-                cursor: index,
-                entry,
+            let columns = entry.iter().map(|column| column.column);
+            compiler.read_columns(table, cursor, columns.zip(first..));
+            compiler.code.emit(Insn::SorterInsert {
+                cursor: sorter,
+                key: first,
+                key_count: entry.len(),
+                start: first,
+                count: entry.len(),
             });
             Ok(())
-        })
+        })?;
+        self.code.emit(Insn::FillIndex {
+            cursor: index,
+            sorter,
+            conflict: is_unique.then(|| conflict_of(key, table)),
+        });
+        Ok(())
     }
 
     /// Adds a row to `sqlite_stat1`, but not for an empty table.
@@ -402,11 +409,12 @@ fn check_definition(create: &CreateTable) -> Result<Table> {
     check_keys(create, &table)?;
 
     let compiler = Compiler {
-        scope: Some(Scope {
+        scopes: vec![Scope {
             table: &table,
             name: &table.name,
             row: Row::Registers { rowid: 0, first: 1 },
-        }),
+            after: 0,
+        }],
         ..Compiler::default()
     };
     for check in &table.checks {

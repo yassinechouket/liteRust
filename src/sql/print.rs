@@ -101,7 +101,11 @@ impl Display for Select {
         flag(f, self.distinct, "DISTINCT ")?;
         list(f, &self.columns)?;
         for (i, table) in self.from.iter().enumerate() {
-            f.write_str(if i == 0 { " FROM " } else { " JOIN " })?;
+            f.write_str(match i {
+                0 => " FROM ",
+                _ if table.is_cross => " CROSS JOIN ",
+                _ => " JOIN ",
+            })?;
             table.fmt(f)?;
         }
         optional(f, "WHERE", self.filter.as_ref())?;

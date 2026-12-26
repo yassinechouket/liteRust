@@ -3,16 +3,14 @@
 //! There are two ways to compile an expression. [`Compiler::value`] stores the result in a
 //! register. [`Compiler::jump_if`] stores nothing and jumps, which is shorter for conditions.
 
+use super::aggregate::{self, is_aggregate};
 use super::builder::{Builder, Label};
-use super::table::ColumnRef;
-use super::{Compiler, Row};
+use super::table::{ColumnRef, Table};
+use super::{Compiler, Row, Scope, TableColumn};
 use crate::sql::ast::{Arguments, BinaryOp, Expr, LikeOp, UnaryOp};
 use crate::value::{Affinity, Collation};
 use crate::vdbe::{Arithmetic, CompareOp, Comparison, Function, Insn, PatternKind, Reg};
 use crate::{Error, Result, Value};
-
-/// Functions that make one value from many rows.
-const AGGREGATES: [&str; 6] = ["avg", "count", "group_concat", "string_agg", "sum", "total"];
 
 /// An operator between two operands, sorted by the code that it needs.
 pub(super) enum Operator {
@@ -150,7 +148,9 @@ impl Compiler<'_> {
     pub(super) fn check_names(&self, expr: &Expr) -> Result<()> {
         let mut unused = Compiler {
             code: Builder::default(),
-            scope: self.scope,
+            scopes: self.scopes.clone(),
+            sorted_columns: self.sorted_columns.clone(),
+            aggregates: self.aggregates.clone(),
         };
         unused.value(expr).map(|_| ())
     }
@@ -189,18 +189,52 @@ impl Compiler<'_> {
             }
             // This only matters for a comparison, which looks for it.
             Expr::Collate { value, .. } => self.value_into(value, dest)?,
+            Expr::Call { name, args } if is_aggregate(name, args) => {
+                self.aggregate_into(expr, name, args, dest)?;
+            }
             Expr::Call { name, args } => self.call_into(name, args, dest)?,
         }
         Ok(())
     }
 
-    /// Reads a column of the current row.
-    pub(super) fn column_into(&mut self, column: ColumnRef, dest: Reg) {
-        let scope = self.scope.expect("the name was found in a table");
+    /// Copies the result of an aggregate function for the current group.
+    fn aggregate_into(
+        &mut self,
+        call: &Expr,
+        name: &str,
+        args: &Arguments,
+        dest: Reg,
+    ) -> Result<()> {
+        let mut known = self.aggregates.iter();
+        if let Some(&(_, from)) = known.find(|(known, _)| known == call) {
+            self.code.emit(Insn::Copy { from, dest });
+            return Ok(());
+        }
+        // There is no group here, for example in `WHERE`, or inside of another aggregate function.
+        aggregate::find(name, args)?;
+        let message = format!("misuse of aggregate function {name}()");
+        Err(Error::Invalid(message))
+    }
+
+    /// Reads a column of a current row.
+    pub(super) fn column_into(&mut self, source: TableColumn, dest: Reg) {
+        let TableColumn { table, column } = source;
+        let scope = self.scopes[table];
         let affinity = scope.table.affinity_of(column);
         let cursor = match scope.row {
             Row::Nowhere => panic!("there is no row to read"),
             Row::Cursor(cursor) => cursor,
+            Row::Sorted { cursor } => {
+                let mut columns = self.sorted_columns.iter();
+                let column = columns.position(|known| *known == source);
+                // The value was already converted before the sort.
+                return self.code.emit(Insn::Column {
+                    cursor,
+                    column: column.expect("the sorter has all used columns"),
+                    default: Value::Null,
+                    dest,
+                });
+            }
             Row::Entry { cursor, index } => {
                 let column = index.position(column);
                 self.code.emit(Insn::Column {
@@ -450,16 +484,7 @@ impl Compiler<'_> {
             Arguments::List { values, .. } => values.as_slice(),
             Arguments::Star => &[],
         };
-        // `max(a)` looks at many rows, and `max(a, b)` only at one.
-        let is_aggregate = AGGREGATES.contains(&lower_name)
-            || (args.len() == 1 && matches!(lower_name, "max" | "min"));
-        if is_aggregate {
-            return Err(Error::Unsupported("aggregate functions, such as count()"));
-        }
-        let wrong_count = || {
-            let message = format!("wrong number of arguments to function {name}()");
-            Err(Error::Invalid(message))
-        };
+        let wrong_count = || Err(wrong_arg_count(name));
         match lower_name {
             "coalesce" | "if" | "iif" if args.len() < 2 => wrong_count(),
             "ifnull" if args.len() != 2 => wrong_count(),
@@ -569,8 +594,8 @@ impl Compiler<'_> {
     fn affinity(&self, expr: &Expr) -> Result<Option<Affinity>> {
         Ok(match expr {
             Expr::Column { table, name } => {
-                let column = self.resolve(table.as_deref(), name)?;
-                self.scope.map(|scope| scope.table.affinity_of(column))
+                let TableColumn { table, column } = self.resolve(table.as_deref(), name)?;
+                Some(self.scopes[table].table.affinity_of(column))
             }
             Expr::Cast { type_name, .. } => Some(Affinity::of_type(type_name)),
             Expr::Collate { value, .. } => self.affinity(value)?,
@@ -579,15 +604,16 @@ impl Compiler<'_> {
     }
 
     /// Returns the rule for comparing this value as a text, if it has one.
-    fn collation(&self, expr: &Expr) -> Result<Option<Collation>> {
+    pub(super) fn collation(&self, expr: &Expr) -> Result<Option<Collation>> {
         match expr {
             Expr::Collate { collation, .. } => Collation::from_name(collation).map(Some),
             Expr::Column { table, name } => {
-                Ok(match (self.resolve(table.as_deref(), name)?, self.scope) {
-                    (ColumnRef::Stored(column), Some(scope)) => {
-                        Some(scope.table.columns[column].collation)
+                let TableColumn { table, column } = self.resolve(table.as_deref(), name)?;
+                Ok(match column {
+                    ColumnRef::Stored(column) => {
+                        Some(self.scopes[table].table.columns[column].collation)
                     }
-                    _ => None,
+                    ColumnRef::Rowid => None,
                 })
             }
             Expr::Cast { value, .. }
@@ -604,9 +630,10 @@ impl Compiler<'_> {
     }
 
     /// Adds all columns that an expression reads. Unknown names are an error later.
-    pub(super) fn used_columns(&self, expr: &Expr, used: &mut Vec<ColumnRef>) {
+    pub(super) fn used_columns(&self, expr: &Expr, used: &mut Vec<TableColumn>) {
         if let Expr::Column { table, name } = expr {
-            used.extend(self.resolve(table.as_deref(), name).ok());
+            let column = self.resolve(table.as_deref(), name).ok();
+            used.extend(column.filter(|column| !used.contains(column)));
         }
         for child in children(expr) {
             self.used_columns(child, used);
@@ -614,17 +641,41 @@ impl Compiler<'_> {
     }
 
     /// Finds the column with this name.
-    pub(super) fn resolve(&self, table_name: Option<&str>, name: &str) -> Result<ColumnRef> {
-        let found = self.scope.and_then(|scope| {
-            let is_right_table =
-                table_name.is_none_or(|name| name.eq_ignore_ascii_case(scope.name));
-            is_right_table.then(|| scope.table.resolve(name)).flatten()
-        });
-        found.ok_or_else(|| {
-            let table = table_name.map(|table| format!("{table}."));
-            Error::NoSuchColumn(format!("{}{name}", table.unwrap_or_default()))
-        })
+    pub(super) fn resolve(&self, table_name: Option<&str>, name: &str) -> Result<TableColumn> {
+        let is_right_table = |scope: &Scope<'_>| {
+            table_name.is_none_or(|table| table.eq_ignore_ascii_case(scope.name))
+        };
+        let find = |find_in: fn(&Table, &str) -> Option<ColumnRef>| {
+            let scopes = self.scopes.iter().enumerate();
+            let mut found = scopes
+                .filter(|(_, scope)| is_right_table(scope))
+                .filter_map(|(table, scope)| {
+                    let column = find_in(scope.table, name)?;
+                    Some(TableColumn { table, column })
+                });
+            (found.next(), found.next())
+        };
+        let full_name = || match table_name {
+            Some(table) => format!("{table}.{name}"),
+            None => name.to_owned(),
+        };
+        // A column of any table hides the rowids of all tables.
+        for find_in in [Table::named_column, Table::resolve] {
+            match find(find_in) {
+                (None, _) => {}
+                (Some(column), None) => return Ok(column),
+                (Some(_), Some(_)) => {
+                    let message = format!("ambiguous column name: {}", full_name());
+                    return Err(Error::Invalid(message));
+                }
+            }
+        }
+        Err(Error::NoSuchColumn(full_name()))
     }
+}
+
+pub(super) fn wrong_arg_count(name: &str) -> Error {
+    Error::Invalid(format!("wrong number of arguments to function {name}()"))
 }
 
 /// Returns the truth value in `x IS TRUE`, which is not a normal comparison: 5 is not equal to
@@ -643,13 +694,21 @@ pub(super) fn has_column(expr: &Expr) -> bool {
 
 /// Returns true if the calculation of the value can end with an error.
 ///
-/// Most functions never fail. A blob can fail as soon as something uses it as a text.
+/// Most functions never fail. A blob can fail as soon as something uses it as a text, and every
+/// column can have a blob.
 pub(super) fn can_fail(expr: &Expr) -> bool {
     const SAFE: [&str; 7] = [
         "length", "lower", "ltrim", "rtrim", "trim", "typeof", "upper",
     ];
     let is_unsafe = match expr {
-        Expr::Call { name, .. } => !SAFE.iter().any(|safe| safe.eq_ignore_ascii_case(name)),
+        Expr::Call { name, .. } => {
+            !SAFE.iter().any(|safe| safe.eq_ignore_ascii_case(name)) || has_column(expr)
+        }
+        Expr::Binary {
+            op: BinaryOp::Concat,
+            ..
+        }
+        | Expr::Cast { .. } => has_column(expr),
         Expr::Like { .. } => true,
         _ => false,
     };
@@ -662,6 +721,45 @@ pub(super) fn can_fail(expr: &Expr) -> bool {
 /// Returns true if `COLLATE` is anywhere in the expression.
 fn has_collate(expr: &Expr) -> bool {
     matches!(expr, Expr::Collate { .. }) || children(expr).into_iter().any(has_collate)
+}
+
+/// Returns the expressions directly inside another one, so that they can change.
+pub(super) fn children_mut(expr: &mut Expr) -> Vec<&mut Expr> {
+    match expr {
+        Expr::Literal(_) | Expr::Boolean(_) | Expr::Column { .. } => Vec::new(),
+        Expr::Unary { operand: value, .. }
+        | Expr::Cast { value, .. }
+        | Expr::Collate { value, .. } => vec![value],
+        Expr::Binary { left, right, .. } => vec![left, right],
+        Expr::Like {
+            value,
+            pattern,
+            escape,
+            ..
+        } => {
+            let mut children: Vec<&mut Expr> = vec![pattern, value];
+            children.extend(escape.as_deref_mut());
+            children
+        }
+        Expr::Between { value, low, high } => vec![value, low, high],
+        Expr::In { value, list } => [&mut **value].into_iter().chain(list).collect(),
+        Expr::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            let branches = branches.iter_mut().flat_map(|(when, then)| [when, then]);
+            let operand = operand.as_deref_mut().into_iter();
+            operand
+                .chain(branches)
+                .chain(otherwise.as_deref_mut())
+                .collect()
+        }
+        Expr::Call { args, .. } => match args {
+            Arguments::Star => Vec::new(),
+            Arguments::List { values, .. } => values.iter_mut().collect(),
+        },
+    }
 }
 
 /// Returns the expressions directly inside another one.
