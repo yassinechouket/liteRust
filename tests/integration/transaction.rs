@@ -724,6 +724,31 @@ fn a_reader_follows_a_log_that_starts_again() {
     same("the log has a new header");
 }
 
+/// A SQLite connection that started to read before our first change does not see our log. It then
+/// uses a journal, although the log is there. After a crash, both files exist.
+#[test]
+fn a_known_log_does_not_hide_a_new_journal() {
+    let disk = MemoryDisk::with_database(TempDb::with_page_size("new_journal", 512).read());
+    let mut ours = open_disk(&disk);
+    ours.execute("CREATE TABLE t(a); INSERT INTO t VALUES (1)")
+        .unwrap();
+    assert_eq!(run(&ours, ALL_ROWS).unwrap().len(), 1);
+    let files = || [FileName::Database, FileName::Log].map(|name| disk.read(name));
+    let before = files();
+
+    disk.write(FileName::Journal, b"old pages".to_vec());
+    for _ in 0..2 {
+        let result = run(&ours, ALL_ROWS);
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+        assert!(ours.execute("INSERT INTO t VALUES (2)").is_err());
+        assert!(ours.checkpoint().is_err());
+    }
+    assert!(files() == before, "SQLite must first undo its transaction");
+
+    disk.write(FileName::Journal, Vec::new());
+    assert_eq!(run(&ours, ALL_ROWS).unwrap().len(), 1);
+}
+
 /// The first read after a commit of somebody else has an error, and the next one works.
 #[test]
 fn a_read_error_does_not_hide_a_commit() {

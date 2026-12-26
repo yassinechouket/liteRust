@@ -26,6 +26,17 @@ pub enum Value {
 }
 
 impl Value {
+    /// Replaces the value with a copy of another one. A text keeps its memory for the new text.
+    pub(crate) fn assign(&mut self, new: ValueRef<'_>) {
+        match (self, new) {
+            (Self::Text(text), ValueRef::Text(new)) => {
+                text.clear();
+                text.push_str(new);
+            }
+            (value, new) => *value = new.into(),
+        }
+    }
+
     /// Returns the name of the storage class, as the function `typeof` does.
     pub(crate) fn type_name(&self) -> &'static str {
         match self {
@@ -34,6 +45,42 @@ impl Value {
             Self::Real(_) => "real",
             Self::Text(_) => "text",
             Self::Blob(_) => "blob",
+        }
+    }
+}
+
+/// A value whose text or bytes stay where they are, for example on a page.
+///
+/// So a comparison needs no copy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ValueRef<'a> {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(&'a str),
+    Blob(&'a [u8]),
+}
+
+impl<'a> From<&'a Value> for ValueRef<'a> {
+    fn from(value: &'a Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Integer(n) => Self::Integer(*n),
+            Value::Real(x) => Self::Real(*x),
+            Value::Text(text) => Self::Text(text),
+            Value::Blob(bytes) => Self::Blob(bytes),
+        }
+    }
+}
+
+impl From<ValueRef<'_>> for Value {
+    fn from(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(n) => Self::Integer(n),
+            ValueRef::Real(x) => Self::Real(x),
+            ValueRef::Text(text) => Self::Text(text.to_owned()),
+            ValueRef::Blob(bytes) => Self::Blob(bytes.to_vec()),
         }
     }
 }

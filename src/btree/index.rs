@@ -21,7 +21,7 @@ use crate::btree::write::{
     store_cell, write_record,
 };
 use crate::btree::{Level, Node, TreeKind, descend, read_record};
-use crate::format::cell;
+use crate::format::cell::{self, Payload};
 use crate::format::page::{PageKind, PageNo};
 use crate::format::{record, varint};
 use crate::pager::{Pager, Snapshot};
@@ -134,8 +134,16 @@ impl IndexPosition {
         self.finish_move(moved)
     }
 
+    /// Finds the record of the current entry on its page, or `None` if there is no current entry.
+    pub(crate) fn payload(&self) -> Result<Option<Payload<'_>>> {
+        let level = self.path.last();
+        level
+            .map(|level| Ok(level.node.index_cell(level.position)?.payload))
+            .transpose()
+    }
+
     /// Reads the values of the current entry, or `None` if there is none.
-    pub(crate) fn entry(&self, pager: &Pager) -> Result<Option<Vec<Value>>> {
+    fn entry(&self, pager: &Pager) -> Result<Option<Vec<Value>>> {
         let level = self.path.last();
         level
             .map(|level| level.node.entry(pager, level.position))
@@ -168,7 +176,7 @@ impl IndexPosition {
         while let Some(page) = next {
             // A damaged file can send us to the same page again, and the scan would not end.
             let left = self.pages_left.checked_sub(1);
-            self.pages_left = left.ok_or(Error::Corrupt("an index uses a page twice"))?;
+            self.pages_left = left.ok_or_else(|| Error::Corrupt("an index uses a page twice"))?;
             let level = descend(&mut self.path, pager, page, TreeKind::Index)?;
             level.position = choose(&level.node)?;
             next = level.node.child(level.position)?;
@@ -213,7 +221,7 @@ impl Node {
         let (mut low, mut high) = (0, self.cells());
         while low < high {
             let middle = usize::midpoint(low, high);
-            let is_before = match order.compare(&self.entry(pager, middle)?, key) {
+            let is_before = match self.compare(pager, middle, order, key)? {
                 Ordering::Less => true,
                 Ordering::Equal => after,
                 Ordering::Greater => false,
@@ -225,6 +233,18 @@ impl Node {
             }
         }
         Ok(low)
+    }
+
+    /// Compares an entry with a key.
+    fn compare(
+        &self,
+        pager: &Pager,
+        cell: usize,
+        order: &KeyOrder,
+        key: &[Value],
+    ) -> Result<Ordering> {
+        let record = read_record(pager, &self.index_cell(cell)?.payload)?;
+        order.compare(record::values(&record)?, key)
     }
 
     fn entry(&self, pager: &Pager, cell: usize) -> Result<Vec<Value>> {
@@ -303,7 +323,7 @@ pub(crate) fn delete(
         let (path, leaf) = find_leaf(pager, root, order, &largest)?;
         let Level { node, position: at } = leaf;
         let mut draft = Draft::new(&node)?;
-        if at >= node.cells() || order.compare(&node.entry(pager, at)?, &largest).is_ne() {
+        if at >= node.cells() || node.compare(pager, at, order, &largest)?.is_ne() {
             return Err(Error::Corrupt("the entries of an index are out of order"));
         }
         draft.cells.remove(at);
@@ -345,8 +365,11 @@ fn is_at(
     order: &KeyOrder,
     entry: &[Value],
 ) -> Result<bool> {
-    let found = position.entry(pager)?;
-    Ok(found.is_some_and(|found| order.compare(&found, entry).is_eq()))
+    let Some(level) = position.path.last() else {
+        return Ok(false);
+    };
+    let found = level.node.compare(pager, level.position, order, entry)?;
+    Ok(found.is_eq())
 }
 
 /// Finds the leaf where an entry belongs, and the pages above it.

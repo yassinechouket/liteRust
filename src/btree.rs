@@ -22,6 +22,8 @@ pub(crate) use index::{
 };
 pub use write::{create, delete, insert};
 
+use std::borrow::Cow;
+
 use crate::format::cell::{self, IndexCell, InteriorCell, LeafCell, Payload};
 use crate::format::page::{PageHeader, PageKind, PageNo};
 use crate::pager::{Page, Pager, Snapshot};
@@ -124,7 +126,10 @@ impl<'db> TableCursor<'db> {
 
     /// Reads the record of the current row, or `None` if the cursor is not on a row.
     pub fn record(&self) -> Result<Option<Vec<u8>>> {
-        self.position.record(self.pager)
+        let payload = self.position.payload()?;
+        payload
+            .map(|payload| Ok(read_record(self.pager, &payload)?.into_owned()))
+            .transpose()
     }
 
     /// Returns the pages from the root to the leaf of the current row.
@@ -189,12 +194,12 @@ impl Position {
         Ok(self.rowid == Some(rowid))
     }
 
-    pub(crate) fn record(&self, pager: &Pager) -> Result<Option<Vec<u8>>> {
+    /// Finds the record of the current row on its page, or `None` if there is no current row.
+    pub(crate) fn payload(&self) -> Result<Option<Payload<'_>>> {
         let (Some(leaf), Some(_)) = (self.path.last(), self.rowid) else {
             return Ok(None);
         };
-        let cell = leaf.node.leaf_cell(leaf.position)?;
-        read_record(pager, &cell.payload).map(Some)
+        Ok(Some(leaf.node.leaf_cell(leaf.position)?.payload))
     }
 
     /// Leaves the current row, and gives back the pages on the way to it.
@@ -377,7 +382,7 @@ impl Node {
         };
         self.cell_bytes(index)?
             .get(..size)
-            .ok_or(Error::Corrupt("a cell ends after the end of the page"))
+            .ok_or_else(|| Error::Corrupt("a cell ends after the end of the page"))
     }
 
     /// Returns the bytes from the start of a cell to the end of the page.
@@ -389,7 +394,7 @@ impl Node {
         }
         self.bytes
             .get(offset.into()..)
-            .ok_or(Error::Corrupt("a cell starts after the end of the page"))
+            .ok_or_else(|| Error::Corrupt("a cell starts after the end of the page"))
     }
 }
 
@@ -402,12 +407,21 @@ fn check_record_len(pager: &Pager, payload: &Payload<'_>) -> Result<()> {
 }
 
 /// Joins the parts of a record that are in the cell and on overflow pages.
-fn read_record(pager: &Pager, payload: &Payload<'_>) -> Result<Vec<u8>> {
+///
+/// Most records have only one part. They stay on their page, without a copy.
+pub(crate) fn read_record<'page>(
+    pager: &Pager,
+    payload: &Payload<'page>,
+) -> Result<Cow<'page, [u8]>> {
+    if payload.first_overflow_page.is_none() {
+        return Ok(Cow::Borrowed(payload.local));
+    }
     check_record_len(pager, payload)?;
     let mut record = payload.local.to_vec();
     let mut next = payload.first_overflow_page;
     while record.len() < payload.record_len {
-        let number = next.ok_or(Error::Corrupt("a chain of overflow pages ends too early"))?;
+        let number =
+            next.ok_or_else(|| Error::Corrupt("a chain of overflow pages ends too early"))?;
         let page = pager.read_page(number)?;
         let (link, content) = page
             .split_first_chunk()
@@ -416,5 +430,5 @@ fn read_record(pager: &Pager, payload: &Payload<'_>) -> Result<Vec<u8>> {
         record.extend_from_slice(&content[..missing.min(content.len())]);
         next = PageNo::new(u32::from_be_bytes(*link));
     }
-    Ok(record)
+    Ok(Cow::Owned(record))
 }

@@ -10,6 +10,7 @@
 //! The header length and the types are varints. The header length counts itself.
 
 use crate::format::varint;
+use crate::value::ValueRef;
 use crate::{Error, Result, Value};
 
 /// The storage class and the length of one value, packed into one number.
@@ -143,64 +144,109 @@ const MAX_HEADER_LEN: usize = 32_768 * 3 + 3;
 /// Returns [`Error::Unsupported`] for text that is not valid UTF-8. Turso also
 /// rejects it, and SQLite returns it unchanged.
 pub fn decode(record: &[u8]) -> Result<Vec<Value>> {
-    const BAD_HEADER: Error = Error::Corrupt("record header is cut short");
+    values(record)?
+        .map(|value| value.map(Value::from))
+        .collect()
+}
 
-    let (header_len, used) = varint::read(record).ok_or(BAD_HEADER)?;
+/// Reads the values of a record one after the other. A value that nobody asks for costs nothing.
+pub(crate) fn values(record: &[u8]) -> Result<impl Iterator<Item = Result<ValueRef<'_>>>> {
+    Ok(fields(record)?.map(|field| field?.value(record)))
+}
+
+const BAD_HEADER: Error = Error::Corrupt("record header is cut short");
+
+/// Finds the values of a record without decoding them.
+pub(crate) fn fields(record: &[u8]) -> Result<Fields<'_>> {
+    let (header_len, used) = varint::read(record).ok_or_else(|| BAD_HEADER)?;
     let header_len = usize::try_from(header_len).map_err(|_| BAD_HEADER)?;
     if header_len > MAX_HEADER_LEN {
         return Err(Error::Corrupt(
             "a record header is longer than SQLite allows",
         ));
     }
-    let mut types = record.get(used..header_len).ok_or(BAD_HEADER)?;
-    let mut body = &record[header_len..];
-
-    let mut values = Vec::new();
-    while !types.is_empty() {
-        let (code, used) = varint::read(types).ok_or(BAD_HEADER)?;
-        types = &types[used..];
-
-        let serial_type = SerialType::from_code(code)?;
-        let (content, rest) = body
-            .split_at_checked(serial_type.content_len())
-            .ok_or(Error::Corrupt("record body is cut short"))?;
-        body = rest;
-        values.push(decode_value(serial_type, content)?);
-    }
-
-    if !body.is_empty() {
-        return Err(Error::Corrupt("record body has bytes that no column uses"));
-    }
-    Ok(values)
+    Ok(Fields {
+        types: record.get(used..header_len).ok_or_else(|| BAD_HEADER)?,
+        start: header_len,
+        record_len: record.len(),
+    })
 }
 
-fn decode_value(serial_type: SerialType, content: &[u8]) -> Result<Value> {
-    Ok(match serial_type {
-        SerialType::Null => Value::Null,
-        SerialType::Zero => Value::Integer(0),
-        SerialType::One => Value::Integer(1),
-        SerialType::Int8
-        | SerialType::Int16
-        | SerialType::Int24
-        | SerialType::Int32
-        | SerialType::Int48
-        | SerialType::Int64 => Value::Integer(decode_integer(content)),
-        SerialType::Real => {
-            // An IEEE 754 double has the same 8 bytes as the integer with its bits.
-            let x = f64::from_bits(decode_integer(content).cast_unsigned());
-            if x.is_nan() {
-                Value::Null
-            } else {
-                Value::Real(x)
+/// The place of one value in a record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Field {
+    serial_type: SerialType,
+    start: usize,
+}
+
+impl Field {
+    /// Decodes the value. `record` must be the record of this field.
+    pub(crate) fn value(self, record: &[u8]) -> Result<ValueRef<'_>> {
+        let content = &record[self.start..self.start + self.serial_type.content_len()];
+        Ok(match self.serial_type {
+            SerialType::Null => ValueRef::Null,
+            SerialType::Zero => ValueRef::Integer(0),
+            SerialType::One => ValueRef::Integer(1),
+            SerialType::Int8
+            | SerialType::Int16
+            | SerialType::Int24
+            | SerialType::Int32
+            | SerialType::Int48
+            | SerialType::Int64 => ValueRef::Integer(decode_integer(content)),
+            SerialType::Real => {
+                // An IEEE 754 double has the same 8 bytes as the integer with its bits.
+                let x = f64::from_bits(decode_integer(content).cast_unsigned());
+                if x.is_nan() {
+                    ValueRef::Null
+                } else {
+                    ValueRef::Real(x)
+                }
             }
+            SerialType::Blob(_) => ValueRef::Blob(content),
+            SerialType::Text(_) => ValueRef::Text(
+                str::from_utf8(content)
+                    .map_err(|_| Error::Unsupported("a text is not valid UTF-8"))?,
+            ),
+        })
+    }
+}
+
+/// The fields of a record, from the first to the last. Nobody should go on after an error.
+#[derive(Debug)]
+pub(crate) struct Fields<'a> {
+    /// The rest of the header.
+    types: &'a [u8],
+    /// The start of the next value.
+    start: usize,
+    record_len: usize,
+}
+
+impl Fields<'_> {
+    fn read_next(&mut self) -> Result<Option<Field>> {
+        if self.types.is_empty() {
+            if self.start < self.record_len {
+                return Err(Error::Corrupt("record body has bytes that no column uses"));
+            }
+            return Ok(None);
         }
-        SerialType::Blob(_) => Value::Blob(content.to_vec()),
-        SerialType::Text(_) => {
-            let text = str::from_utf8(content)
-                .map_err(|_| Error::Unsupported("a text is not valid UTF-8"))?;
-            Value::Text(text.to_owned())
-        }
-    })
+        let (code, used) = varint::read(self.types).ok_or_else(|| BAD_HEADER)?;
+        let serial_type = SerialType::from_code(code)?;
+        let start = self.start;
+        self.types = &self.types[used..];
+        self.start = start
+            .checked_add(serial_type.content_len())
+            .filter(|&end| end <= self.record_len)
+            .ok_or_else(|| Error::Corrupt("record body is cut short"))?;
+        Ok(Some(Field { serial_type, start }))
+    }
+}
+
+impl Iterator for Fields<'_> {
+    type Item = Result<Field>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.read_next().transpose()
+    }
 }
 
 /// Widens a big-endian signed integer of 1 to 8 bytes to 64 bits.

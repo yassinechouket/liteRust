@@ -48,10 +48,10 @@ impl<'page> Payload<'page> {
         let record_len = Some(record_len)
             .filter(|&len| len <= MAX_RECORD_LEN)
             .and_then(|len| usize::try_from(len).ok())
-            .ok_or(Error::Corrupt("a record is longer than the format allows"))?;
+            .ok_or_else(|| Error::Corrupt("a record is longer than the format allows"))?;
         let (local, mut rest) = bytes
             .split_at_checked(local_len(record_len))
-            .ok_or(CUT_SHORT)?;
+            .ok_or_else(|| CUT_SHORT)?;
         let mut first_overflow_page = None;
         if local.len() < record_len {
             first_overflow_page = Some(read_page_no(rest)?);
@@ -81,9 +81,9 @@ impl<'page> LeafCell<'page> {
     /// Parses the cell at the start of `bytes`, which ends where the page ends.
     pub fn parse(bytes: &'page [u8], usable_size: usize) -> Result<Self> {
         let whole = bytes;
-        let (record_len, used) = varint::read(bytes).ok_or(CUT_SHORT)?;
+        let (record_len, used) = varint::read(bytes).ok_or_else(|| CUT_SHORT)?;
         let bytes = &bytes[used..];
-        let (rowid, used) = varint::read(bytes).ok_or(CUT_SHORT)?;
+        let (rowid, used) = varint::read(bytes).ok_or_else(|| CUT_SHORT)?;
         let bytes = &bytes[used..];
         let (payload, rest) = Payload::parse(bytes, record_len, |len| local_len(len, usable_size))?;
         Ok(Self {
@@ -109,8 +109,8 @@ impl<'page> IndexCell<'page> {
     /// `child_len` is the length of the child in front of the entry: 4 on an interior page, and
     /// 0 on a leaf.
     pub fn parse(bytes: &'page [u8], child_len: usize, usable_size: usize) -> Result<Self> {
-        let entry = bytes.get(child_len..).ok_or(CUT_SHORT)?;
-        let (record_len, used) = varint::read(entry).ok_or(CUT_SHORT)?;
+        let entry = bytes.get(child_len..).ok_or_else(|| CUT_SHORT)?;
+        let (record_len, used) = varint::read(entry).ok_or_else(|| CUT_SHORT)?;
         let local_len = |len| index_local_len(len, usable_size);
         let (payload, rest) = Payload::parse(&entry[used..], record_len, local_len)?;
         Ok(Self {
@@ -144,7 +144,7 @@ impl InteriorCell {
     /// Parses the cell at the start of `bytes`.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let left_child = read_page_no(bytes)?;
-        let (rowid, used) = varint::read(&bytes[4..]).ok_or(CUT_SHORT)?;
+        let (rowid, used) = varint::read(&bytes[4..]).ok_or_else(|| CUT_SHORT)?;
         Ok(Self {
             left_child,
             rowid: rowid.cast_signed(),
@@ -179,10 +179,9 @@ pub(crate) fn with_left_child(child: PageNo, key: &[u8]) -> Vec<u8> {
 }
 
 fn read_page_no(bytes: &[u8]) -> Result<PageNo> {
-    let number = bytes.first_chunk().ok_or(CUT_SHORT)?;
-    PageNo::new(u32::from_be_bytes(*number)).ok_or(Error::Corrupt(
-        "a cell points to page 0, which does not exist",
-    ))
+    let number = bytes.first_chunk().ok_or_else(|| CUT_SHORT)?;
+    PageNo::new(u32::from_be_bytes(*number))
+        .ok_or_else(|| Error::Corrupt("a cell points to page 0, which does not exist"))
 }
 
 /// Returns how many bytes of a record stay on a table leaf.

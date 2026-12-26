@@ -100,11 +100,7 @@ At least four entries must fit on one page. Longer entries go to overflow pages,
 
 An index can have more than one column, such as `CREATE INDEX i ON people(city, name)`. The rule is the one of a phone book: compare the first column, and look at the next one only if they are equal.
 
-Each column has its own rules. With `COLLATE NOCASE`, `Ada` is equal to `ada`. With `DESC`, the result is turned around. `KeyOrder` holds the rules, and one function uses them for everything:
-
-```rust
-fn compare(&self, entry: &[Value], key: &[Value]) -> Ordering
-```
+Each column has its own rules. With `COLLATE NOCASE`, `Ada` is equal to `ada`. With `DESC`, the result is turned around. `KeyOrder` holds the rules, and `KeyOrder::compare` uses them for everything. It gets the values of an entry and a key, and says which one comes first.
 
 The trick is that the key can be shorter than the entry. Then only its columns count. The key `('Oslo')` is equal to all entries of Oslo. So the same function finds one entry, or the first one of many.
 
@@ -327,7 +323,7 @@ The second large test changes tables with random indexes. After each script, SQL
 
 ## How fast is it?
 
-[docs/BENCHMARKS.md](../BENCHMARKS.md) has the times for searches and changes, with SQLite next to them. The short version:
+[docs/BENCHMARKS.md](../BENCHMARKS.md) has the times for searches and changes, with SQLite next to them. [Lesson 9b](09b-make-it-faster.md) then makes liteRust faster. The short version at the end of this step:
 
 - With an index, a search for one name takes 0.16 ms and not 66 ms.
 - The first index doubles the time of an `INSERT`.

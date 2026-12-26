@@ -37,7 +37,7 @@ cargo bench
 - `log` lists the pages in the write-ahead log. The log is usually empty when no program uses the database.
 - `record` decodes the bytes of one row.
 - `parse` shows how liteRust understands SQL, with parentheses around every operator.
-- `cargo bench` measures searches and changes, with and without indexes. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains the results.
+- `cargo bench` measures searches and changes, with and without indexes. `cargo bench -- searches` runs only the first half. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains the results.
 
 ## Progress
 
@@ -53,6 +53,7 @@ cargo bench
 | 7 | [Change data with SQL](docs/lessons/07-change-data-with-sql.md) | Done |
 | 8 | [Transactions and recovery](docs/lessons/08-transactions-and-recovery.md) | Done |
 | 9 | [Indexes and the planner](docs/lessons/09-indexes-and-the-planner.md) | Done |
+| 9b | [Make it faster](docs/lessons/09b-make-it-faster.md) | Done |
 | 10 | Sort, group, and join | Next |
 | 11 | Async I/O and simulation | |
 | 12 | Concurrent writers | |

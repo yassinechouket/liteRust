@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use super::Value;
+use super::{Value, ValueRef};
 use crate::{Error, Result};
 
 /// A rule for the order of texts.
@@ -65,41 +65,55 @@ pub struct KeyOrder {
 impl KeyOrder {
     /// Compares an entry with a key. The first different value decides.
     ///
-    /// If the key has fewer values, only the start of the entry counts.
-    pub(crate) fn compare(&self, entry: &[Value], key: &[Value]) -> Ordering {
-        for (i, (value, other)) in entry.iter().zip(key).enumerate() {
+    /// If the key has fewer values, only the start of the entry counts. The comparison takes only
+    /// the values that it needs from `entry`, so the others are never decoded.
+    pub(crate) fn compare<'a>(
+        &self,
+        mut entry: impl Iterator<Item = Result<ValueRef<'a>>>,
+        key: &[Value],
+    ) -> Result<Ordering> {
+        for (i, other) in key.iter().enumerate() {
+            let Some(value) = entry.next() else {
+                return Ok(Ordering::Less); // a damaged entry can be too short
+            };
             let column = self.columns.get(i);
             let collation = column.map_or(Collation::Binary, |column| column.collation);
-            let order = value.compare(other, collation);
+            let order = value?.compare(other.into(), collation);
             if order.is_ne() {
                 let descending = column.is_some_and(|column| column.descending);
-                return if descending { order.reverse() } else { order };
+                return Ok(if descending { order.reverse() } else { order });
             }
         }
-        // A damaged entry can be too short.
-        entry.len().min(key.len()).cmp(&key.len())
+        Ok(Ordering::Equal)
     }
 }
 
 impl Value {
+    /// Compares two values of any type, as [`ValueRef::compare`] does.
+    pub(crate) fn compare(&self, other: &Self, collation: Collation) -> Ordering {
+        ValueRef::from(self).compare(other.into(), collation)
+    }
+}
+
+impl ValueRef<'_> {
     /// Compares two values of any type. This order is also the order of `ORDER BY`.
     ///
     /// NULL is the smallest value. Then come numbers, texts, and blobs.
-    pub(crate) fn compare(&self, other: &Self, collation: Collation) -> Ordering {
+    pub(crate) fn compare(self, other: ValueRef<'_>, collation: Collation) -> Ordering {
         match (self, other) {
-            (Self::Integer(left), Self::Integer(right)) => left.cmp(right),
-            (Self::Real(left), Self::Real(right)) => compare_reals(*left, *right),
-            (Self::Integer(left), Self::Real(right)) => compare_integer_with_real(*left, *right),
-            (Self::Real(left), Self::Integer(right)) => {
-                compare_integer_with_real(*right, *left).reverse()
+            (Self::Integer(left), ValueRef::Integer(right)) => left.cmp(&right),
+            (Self::Real(left), ValueRef::Real(right)) => compare_reals(left, right),
+            (Self::Integer(left), ValueRef::Real(right)) => compare_integer_with_real(left, right),
+            (Self::Real(left), ValueRef::Integer(right)) => {
+                compare_integer_with_real(right, left).reverse()
             }
-            (Self::Text(left), Self::Text(right)) => collation.compare(left, right),
-            (Self::Blob(left), Self::Blob(right)) => left.cmp(right),
+            (Self::Text(left), ValueRef::Text(right)) => collation.compare(left, right),
+            (Self::Blob(left), ValueRef::Blob(right)) => left.cmp(right),
             _ => self.type_rank().cmp(&other.type_rank()),
         }
     }
 
-    fn type_rank(&self) -> u8 {
+    fn type_rank(self) -> u8 {
         match self {
             Self::Null => 0,
             Self::Integer(_) | Self::Real(_) => 1,
@@ -136,4 +150,34 @@ fn compare_integer_with_real(integer: i64, real: f64) -> Ordering {
     integer
         .cmp(&whole)
         .then_with(|| compare_reals(whole as f64, real))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comparison_stops_at_the_first_difference() {
+        let order = KeyOrder {
+            columns: Vec::new(),
+        };
+        let damaged = || {
+            let values = [1, 5].map(|n| Ok(ValueRef::Integer(n)));
+            values.into_iter().chain([Err(Error::Corrupt("bad"))])
+        };
+        let compare = |key: &[i64]| {
+            let key: Vec<Value> = key.iter().copied().map(Value::Integer).collect();
+            order.compare(damaged(), &key)
+        };
+        assert_eq!(compare(&[2, 0, 0]).unwrap(), Ordering::Less);
+        assert_eq!(compare(&[1, 4, 0]).unwrap(), Ordering::Greater);
+        assert_eq!(compare(&[1, 5]).unwrap(), Ordering::Equal);
+        assert!(compare(&[1, 5, 0]).is_err());
+        // An entry that ends too early comes before the key.
+        let short = order.compare(
+            [Ok(ValueRef::Integer(1))].into_iter(),
+            &[1.into(), 0.into()],
+        );
+        assert_eq!(short.unwrap(), Ordering::Less);
+    }
 }

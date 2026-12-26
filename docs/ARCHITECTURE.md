@@ -63,7 +63,7 @@ The SQL layer has four parts. `sql::lexer` splits the text into tokens. `sql::pa
 
 The compiler has seven parts. `compile::table` reads the columns and the rules of a table from its `CREATE TABLE` text, and `compile::index` does the same for an index. `compile::plan` chooses how to find the rows, and writes the loop around them. `compile::expression` writes the code for values and conditions. `compile::change` writes the code for `INSERT`, `UPDATE`, and `DELETE`, and `compile::create` the code for `CREATE`, `DROP INDEX`, and `ANALYZE`. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
 
-The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. The machine stops at each `ResultRow` and goes on when the caller asks for the next row. For a change, `vdbe::execute` runs the program to its end, and then commits or rolls back. The machine borrows the pager only while it runs. `vdbe::insn` lists the instructions. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
+The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. The machine stops at each `ResultRow` and goes on when the caller asks for the next row. For a change, `vdbe::execute` runs the program to its end, and then commits or rolls back. The machine borrows the pager only while it runs. `vdbe::insn` lists the instructions. `vdbe::current` finds the values in the record under a cursor, and decodes one only when an instruction reads it. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
 
 The B-tree has three parts of its own. `btree::write` changes rows, `btree::index` reads and changes index trees, and `btree::balance` splits and merges the pages of both kinds. After an error, they call `Pager::undo`, so a half-finished split is never committed.
 
@@ -96,6 +96,15 @@ enum Value {
 	Real(f64),
 	Text(String),
 	Blob(Vec<u8>),
+}
+
+/// The same, but the text or the bytes stay on their page. A comparison needs no copy.
+enum ValueRef<'a> {
+	Null,
+	Integer(i64),
+	Real(f64),
+	Text(&'a str),
+	Blob(&'a [u8]),
 }
 
 /// A page number. Pages count from 1, so 0 can never be a valid page.

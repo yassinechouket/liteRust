@@ -325,6 +325,7 @@ It is tempting to write the first transaction directly into the new file, becaus
 | `a_log_with_pages_of_another_size_is_an_error` | A log that does not fit the database |
 | `a_reader_notices_a_new_end_of_the_log` | Frames that we have seen were replaced by others |
 | `a_reader_follows_a_log_that_starts_again` | A checkpoint of another connection, and a log that has only a header |
+| `a_known_log_does_not_hide_a_new_journal` | We look for a journal at each start, also when the log is there. [Lesson 9b](09b-make-it-faster.md) explains why |
 | `a_read_error_does_not_hide_a_commit` | A read error is reported, and the next query sees the newest state |
 | `a_read_error_undoes_only_its_own_statement` | The transaction goes on after an error of the disk |
 | `damaged_logs_mean_the_same_as_in_sqlite` | Random damage, and both engines recover the same bytes |
@@ -371,6 +372,7 @@ After the changes, I ran the same simulation again. It made about 69,000 commits
 - **`SAVEPOINT`**, which is a transaction inside a transaction.
 - **Rollback journals.** If SQLite crashed in its older mode, a `-journal` file has the old pages. We refuse the database, and you must open it with SQLite once.
 - **Other modes.** A change by liteRust always switches the database to the log, and SQLite then uses it too. `PRAGMA journal_mode = DELETE` in SQLite switches back.
+- **The first change while SQLite reads.** If SQLite has a read transaction open in its older mode, and liteRust makes the first change at this moment, SQLite does not notice the new log. If SQLite then changes the database too, its commit disappears without an error. SQLite prevents this with an exclusive lock when it switches the mode, and we do not take one yet.
 - **Two empty files.** `-wal` and `-shm` stay after the program ends. You can delete them when nobody uses the database, and SQLite does it by itself.
 
 ## Compare with Turso
