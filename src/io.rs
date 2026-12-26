@@ -2,6 +2,13 @@
 //!
 //! The pager only uses the traits [`Disk`] and [`File`]. It does not know whether the bytes are
 //! on a real disk, in memory, or in a test that makes reads and writes fail.
+//!
+//! A file can also read in the background. [`File::start_read`] then returns at once, and the
+//! caller asks the [`Completion`] for the bytes later.
+
+mod simulated;
+
+pub use simulated::{ReadEvent, SimulatedDisk};
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -13,6 +20,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::task::Poll;
 
 use crate::{Error, Result};
 
@@ -39,6 +47,62 @@ pub trait Disk: Debug {
 
     /// Creates an empty file that nobody else can find. It is gone as soon as it is closed.
     fn create_temporary(&self) -> io::Result<Box<dyn File>>;
+
+    /// Waits until one more of the reads in the background is finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no read is running, because the caller would wait forever.
+    fn wait(&self) -> io::Result<()> {
+        Err(io::Error::other("no read is running"))
+    }
+
+    /// Returns a random number. A simulation needs a disk that always chooses the same ones.
+    fn random(&self) -> u64 {
+        random()
+    }
+}
+
+/// A read that a [`File`] has started.
+///
+/// The disk keeps one clone and puts the bytes into it. The reader keeps another one and asks for
+/// them. The bytes belong to the read and not to the reader, so a reader that does not need them
+/// any more can simply go away.
+///
+/// # Examples
+///
+/// ```
+/// use literust::io::Completion;
+///
+/// let reader = Completion::default();
+/// let disk = reader.clone();
+/// assert!(reader.poll().is_pending());
+/// disk.finish(Ok([1, 2, 3].into()));
+/// assert!(reader.poll().is_ready());
+/// assert!(reader.poll().is_pending(), "the bytes are gone");
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Completion(Rc<RefCell<Option<ReadResult>>>);
+
+type ReadResult = io::Result<Rc<[u8]>>;
+
+impl Completion {
+    /// Ends the read.
+    pub fn finish(&self, result: io::Result<Rc<[u8]>>) {
+        *self.0.borrow_mut() = Some(result);
+    }
+
+    /// Takes the bytes, or returns [`Poll::Pending`] while the disk is still working.
+    ///
+    /// Only the first call after the end of the read gets them.
+    pub fn poll(&self) -> Poll<io::Result<Rc<[u8]>>> {
+        self.0.take().map_or(Poll::Pending, Poll::Ready)
+    }
+
+    /// Returns true if the bytes are here, and nobody has taken them yet.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.borrow().is_some()
+    }
 }
 
 /// How many others can have a lock at the same time.
@@ -53,7 +117,8 @@ pub enum Lock {
 /// A file that is read and written at given positions.
 ///
 /// Every method takes `&mut self`, because a file on a disk has one position that all
-/// reads and writes share. So the compiler rejects two reads at the same time.
+/// reads and writes share. Only reads in the background can run at the same time, and the disk
+/// must take care that they do not disturb each other.
 pub trait File: Debug {
     /// Returns the size in bytes.
     fn size(&mut self) -> io::Result<u64>;
@@ -64,6 +129,18 @@ pub trait File: Debug {
     ///
     /// Returns [`ErrorKind::UnexpectedEof`] if the file ends too early.
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()>;
+
+    /// Starts to read `len` bytes at `offset`, and does not wait for them.
+    ///
+    /// [`Disk::wait`] waits for one of the running reads. A file that cannot read in the
+    /// background does the whole work here, and its reads are always finished.
+    fn start_read(&mut self, offset: u64, len: usize) -> Completion {
+        let mut bytes: Rc<[u8]> = vec![0; len].into();
+        let result = self.read_at(offset, Rc::make_mut(&mut bytes));
+        let completion = Completion::default();
+        completion.finish(result.map(|()| bytes));
+        completion
+    }
 
     /// Writes all of `bytes`, starting at `offset`.
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
@@ -209,7 +286,7 @@ impl Disk for RealDisk {
 /// Returns a random number.
 ///
 /// The standard library has no function for this, but it chooses random keys for its hashes.
-pub(crate) fn random() -> u64 {
+fn random() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 

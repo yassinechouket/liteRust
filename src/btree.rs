@@ -25,6 +25,7 @@ pub(crate) use load::IndexLoader;
 pub use write::{create, delete, insert};
 
 use std::borrow::Cow;
+use std::task::{Poll, ready};
 
 use crate::format::cell::{self, IndexCell, InteriorCell, LeafCell, Payload};
 use crate::format::page::{PageHeader, PageKind, PageNo};
@@ -61,6 +62,19 @@ pub(crate) struct Position {
     path: Vec<Level>,
     /// The rowid of the current row, or `None` if the cursor is not on a row.
     rowid: Option<i64>,
+    step: Step,
+}
+
+/// Where a move to the next row goes on after it has waited for a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// No move is under way.
+    Rest,
+    /// The scan starts, and it needs the root page.
+    Root,
+    /// The path is right, and the next row is the first one after it. Its rowid must be larger
+    /// than `previous`.
+    Settle { previous: Option<i64> },
 }
 
 #[derive(Debug)]
@@ -105,12 +119,13 @@ impl<'db> TableCursor<'db> {
 
     /// Moves to the first row. Returns false if the table is empty.
     pub fn first(&mut self) -> Result<bool> {
-        self.position.first(self.pager)
+        self.pager.wait_for(|| self.position.poll_first(self.pager))
     }
 
     /// Moves to the next row. Returns false if there are no more rows.
     pub fn advance(&mut self) -> Result<bool> {
-        self.position.advance(self.pager)
+        self.pager
+            .wait_for(|| self.position.poll_advance(self.pager))
     }
 
     /// Moves to the row with this rowid. Returns false if there is no such row.
@@ -146,6 +161,7 @@ impl Position {
             root,
             path: Vec::new(),
             rowid: None,
+            step: Step::Rest,
         }
     }
 
@@ -157,10 +173,48 @@ impl Position {
         self.rowid
     }
 
-    pub(crate) fn first(&mut self, pager: &Pager) -> Result<bool> {
-        self.reset();
-        self.descend(pager, self.root)?;
-        self.settle(pager, None)
+    /// Moves to the first row. Returns false if the table is empty.
+    ///
+    /// After [`Poll::Pending`], the same call goes on where this one has stopped.
+    pub(crate) fn poll_first(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+        if self.step == Step::Rest {
+            self.reset();
+            self.step = Step::Root;
+        }
+        self.go_on(pager)
+    }
+
+    /// Moves to the next row. Returns false if there are no more rows.
+    ///
+    /// After [`Poll::Pending`], the same call goes on where this one has stopped.
+    pub(crate) fn poll_advance(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+        if self.step == Step::Rest {
+            let previous = self.rowid.take();
+            let (Some(leaf), Some(_)) = (self.path.last_mut(), previous) else {
+                return Poll::Ready(Ok(false));
+            };
+            leaf.position += 1;
+            self.step = Step::Settle { previous };
+        }
+        self.go_on(pager)
+    }
+
+    fn go_on(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+        let result = ready!(self.poll_step(pager));
+        self.step = Step::Rest; // also after an error
+        Poll::Ready(result)
+    }
+
+    fn poll_step(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+        if self.step == Step::Root {
+            let page = ready!(pager.poll_page(self.root))?;
+            enter(&mut self.path, self.root, page, TreeKind::Table)?;
+            self.step = Step::Settle { previous: None };
+        }
+        let Step::Settle { previous } = self.step else {
+            unreachable!("both moves start with a step");
+        };
+        self.settle(pager, previous)
     }
 
     /// Moves to the last row. Returns false if the table is empty.
@@ -180,19 +234,10 @@ impl Position {
         Ok(true)
     }
 
-    pub(crate) fn advance(&mut self, pager: &Pager) -> Result<bool> {
-        let previous = self.rowid.take();
-        let (Some(leaf), Some(_)) = (self.path.last_mut(), previous) else {
-            return Ok(false);
-        };
-        leaf.position += 1;
-        self.settle(pager, previous)
-    }
-
     pub(crate) fn seek(&mut self, pager: &Pager, rowid: i64) -> Result<bool> {
         self.descend_to_leaf(pager, rowid)?;
         // Every row from here on must have at least this rowid.
-        self.settle(pager, rowid.checked_sub(1))?;
+        pager.wait_for(|| self.settle(pager, rowid.checked_sub(1)))?;
         Ok(self.rowid == Some(rowid))
     }
 
@@ -208,6 +253,7 @@ impl Position {
     pub(crate) fn reset(&mut self) {
         self.path.clear();
         self.rowid = None;
+        self.step = Step::Rest;
     }
 
     /// Goes to the leaf for a rowid, and there to the first row that is not smaller.
@@ -233,7 +279,10 @@ impl Position {
     ///
     /// Each turn of the loop does one of three things. It stops on a row, goes
     /// down to a child, or goes up because the current page has nothing left.
-    fn settle(&mut self, pager: &Pager, previous: Option<i64>) -> Result<bool> {
+    ///
+    /// If the child is not here yet, nothing has changed since the start of the turn. So the
+    /// next call finds the same child.
+    fn settle(&mut self, pager: &Pager, previous: Option<i64>) -> Poll<Result<bool>> {
         while let Some(level) = self.path.last() {
             if level.position == level.node.positions() {
                 self.path.pop();
@@ -241,19 +290,20 @@ impl Position {
                     parent.position += 1;
                 }
             } else if let Some(child) = level.node.child(level.position)? {
-                self.descend(pager, child)?;
+                let page = ready!(pager.poll_page(child))?;
+                enter(&mut self.path, child, page, TreeKind::Table)?;
             } else {
                 let rowid = level.node.rowid(level.position)?;
                 // A damaged file can send us to the same page again. The rowids
                 // then stop growing, so this check also ends endless scans.
                 if previous.is_some_and(|previous| rowid <= previous) {
-                    return Err(Error::Corrupt("rowids are out of order"));
+                    return Poll::Ready(Err(Error::Corrupt("rowids are out of order")));
                 }
                 self.rowid = Some(rowid);
-                return Ok(true);
+                return Poll::Ready(Ok(true));
             }
         }
-        Ok(false)
+        Poll::Ready(Ok(false))
     }
 }
 
@@ -264,10 +314,15 @@ fn descend<'a>(
     page: PageNo,
     kind: TreeKind,
 ) -> Result<&'a mut Level> {
+    enter(path, page, pager.read_page(page)?, kind)
+}
+
+/// Adds a page to the end of a path, at its first position.
+fn enter(path: &mut Vec<Level>, number: PageNo, page: Page, kind: TreeKind) -> Result<&mut Level> {
     if path.len() == MAX_DEPTH {
         return Err(Error::Corrupt("a tree is too deep"));
     }
-    let node = Node::read(pager, page, kind)?;
+    let node = Node::parse(number, page, kind)?;
     if node.cells() == 0 && !path.is_empty() {
         return Err(Error::Corrupt("a page below the root is empty"));
     }
@@ -292,7 +347,10 @@ struct Node {
 
 impl Node {
     fn read(pager: &Pager, number: PageNo, kind: TreeKind) -> Result<Self> {
-        let bytes = pager.read_page(number)?;
+        Self::parse(number, pager.read_page(number)?, kind)
+    }
+
+    fn parse(number: PageNo, bytes: Page, kind: TreeKind) -> Result<Self> {
         let header = PageHeader::parse(number, &bytes)?;
         match (kind, header.kind.is_table()) {
             (TreeKind::Table, true) | (TreeKind::Index, false) => {}
@@ -418,19 +476,50 @@ pub(crate) fn read_record<'page>(
     if payload.first_overflow_page.is_none() {
         return Ok(Cow::Borrowed(payload.local));
     }
-    check_record_len(pager, payload)?;
-    let mut record = payload.local.to_vec();
-    let mut next = payload.first_overflow_page;
-    while record.len() < payload.record_len {
-        let number =
-            next.ok_or_else(|| Error::Corrupt("a chain of overflow pages ends too early"))?;
-        let page = pager.read_page(number)?;
-        let (link, content) = page
-            .split_first_chunk()
-            .expect("a page has at least 480 bytes");
-        let missing = payload.record_len - record.len();
-        record.extend_from_slice(&content[..missing.min(content.len())]);
-        next = PageNo::new(u32::from_be_bytes(*link));
+    let mut record = LongRecord::new(pager, payload)?;
+    pager.wait_for(|| record.poll(pager))?;
+    Ok(Cow::Owned(record.bytes))
+}
+
+/// A record whose parts come in one after the other from overflow pages.
+#[derive(Debug)]
+pub(crate) struct LongRecord {
+    bytes: Vec<u8>,
+    /// The length of the whole record.
+    len: usize,
+    next: Option<PageNo>,
+}
+
+impl LongRecord {
+    pub(crate) fn new(pager: &Pager, payload: &Payload<'_>) -> Result<Self> {
+        check_record_len(pager, payload)?;
+        Ok(Self {
+            bytes: payload.local.to_vec(),
+            len: payload.record_len,
+            next: payload.first_overflow_page,
+        })
     }
-    Ok(Cow::Owned(record))
+
+    /// Reads the missing parts. Each of them can need a wait.
+    pub(crate) fn poll(&mut self, pager: &Pager) -> Poll<Result<()>> {
+        while self.bytes.len() < self.len {
+            let number = self
+                .next
+                .ok_or_else(|| Error::Corrupt("a chain of overflow pages ends too early"))?;
+            let page = ready!(pager.poll_page(number))?;
+            let (link, content) = page
+                .split_first_chunk()
+                .expect("a page has at least 480 bytes");
+            let missing = self.len - self.bytes.len();
+            self.bytes
+                .extend_from_slice(&content[..missing.min(content.len())]);
+            self.next = PageNo::new(u32::from_be_bytes(*link));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Returns the parts that are already here.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }

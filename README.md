@@ -24,6 +24,7 @@ cargo run -- find file.db users 42
 cargo run -- log file.db
 cargo run -- record 04 00 17 01 67 72 61 63 65 55
 cargo run -- parse "SELECT 1 + 2 * 3"
+cargo run --example scans
 cargo test
 cargo bench
 ```
@@ -37,6 +38,7 @@ cargo bench
 - `log` lists the pages in the write-ahead log. The log is usually empty when no program uses the database.
 - `record` decodes the bytes of one row.
 - `parse` shows how liteRust understands SQL, with parentheses around every operator.
+- `cargo run --example scans` runs three queries at the same time on one thread, with a simulated slow disk.
 - `cargo bench` compares the speed with SQLite. The [benchmarks](docs/benchmarks/README.md) have one page for each measured step, and a table that shows the progress.
 
 ## Progress
@@ -55,8 +57,8 @@ cargo bench
 | 9 | [Indexes and the planner](docs/lessons/09-indexes-and-the-planner.md) | Done |
 | 9b | [Make it faster](docs/lessons/09b-make-it-faster.md) | Done |
 | 10 | [Sort, group, and join](docs/lessons/10-sort-group-and-join.md) | Done |
-| 11 | Async I/O and simulation | Next |
-| 12 | Concurrent writers | |
+| 11 | [Async I/O and simulation](docs/lessons/11-async-io-and-simulation.md) | Done |
+| 12 | Concurrent writers | Next |
 
 Each step on `main` has a git tag, such as `step-00`.
 

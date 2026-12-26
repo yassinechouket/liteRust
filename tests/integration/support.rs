@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use literust::format::page::PageNo;
 use literust::format::record;
-use literust::io::{Disk, File, FileName, Lock, MemoryDisk, MemoryFile};
+use literust::io::{Completion, Disk, File, FileName, Lock, MemoryDisk, MemoryFile};
 use literust::pager::Pager;
 use literust::{Database, Value};
 use rusqlite::types::{FromSql, ValueRef};
@@ -125,6 +125,8 @@ struct TestDiskState {
     recovers: Cell<bool>,
     /// The number of reads that still work before the disk fails.
     reads_left: Cell<Option<usize>>,
+    loses_reads: Cell<bool>,
+    is_read_only: Cell<bool>,
     /// Giving back a lock is an error. Closing the file still works.
     keeps_locks: Cell<bool>,
     cannot_open: Cell<bool>,
@@ -220,6 +222,15 @@ impl TestDisk {
 
     pub fn fail_after_reads(&self, reads: Option<usize>) {
         self.0.reads_left.set(reads);
+    }
+
+    pub fn make_read_only(&self) {
+        self.0.is_read_only.set(true);
+    }
+
+    /// Reads that start while this is on never end.
+    pub fn lose_reads(&self, loses: bool) {
+        self.0.loses_reads.set(loses);
     }
 }
 
@@ -345,6 +356,16 @@ impl File for TestFile {
         self.file.read_at(offset, bytes)
     }
 
+    fn start_read(&mut self, offset: u64, len: usize) -> Completion {
+        let completion = Completion::default();
+        if !self.disk.0.loses_reads.get() {
+            let mut bytes = vec![0; len];
+            let result = self.read_at(offset, &mut bytes);
+            completion.finish(result.map(|()| bytes.into()));
+        }
+        completion
+    }
+
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         self.record(Operation::Write {
             offset,
@@ -360,6 +381,10 @@ impl File for TestFile {
 
     fn sync(&mut self) -> io::Result<()> {
         self.record(Operation::Sync)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.disk.0.is_read_only.get()
     }
 
     fn try_lock(&mut self, lock: Lock) -> io::Result<bool> {

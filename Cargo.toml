@@ -20,6 +20,10 @@ name = "queries"
 harness = false
 
 [[bench]]
+name = "async_io"
+harness = false
+
+[[bench]]
 name = "progress"
 harness = false
 

@@ -9,16 +9,18 @@ mod transaction;
 mod wal;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::rc::Rc;
+use std::task::Poll;
 
 pub use transaction::Snapshot;
 
 use crate::format::header::{self, AutoVacuum, DatabaseHeader, JournalMode, PageSize};
 use crate::format::page::{self, PageKind, PageNo};
-use crate::io::{Disk, File, FileName, Lock, RealDisk};
+use crate::io::{Completion, Disk, File, FileName, Lock, RealDisk};
 use crate::{Error, Result};
 use cache::PageCache;
 use transaction::{Access, Mark};
@@ -65,6 +67,8 @@ struct State {
     file: Box<dyn File>,
     wal: Wal,
     cache: PageCache,
+    /// The pages that are on their way from the disk. They belong to the current snapshot.
+    reads: HashMap<PageNo, Completion>,
     stats: CacheStats,
     access: Access,
     /// How many [`Snapshot`]s exist.
@@ -165,6 +169,7 @@ impl Pager {
                 file,
                 wal: Wal::default(),
                 cache: PageCache::new((CACHE_BYTES / header.page_size.get()) as usize),
+                reads: HashMap::new(),
                 stats: CacheStats::default(),
                 access: Access::None,
                 readers: 0,
@@ -224,31 +229,75 @@ impl Pager {
     ///
     /// Every call fails after a failed commit that could not be undone.
     pub fn read_page(&self, number: PageNo) -> Result<Page> {
+        self.wait_for(|| self.poll_page(number))
+    }
+
+    /// Calls a function until it does not have to wait for the disk any more.
+    pub(crate) fn wait_for<T>(&self, mut poll: impl FnMut() -> Poll<T>) -> T {
+        loop {
+            match poll() {
+                Poll::Ready(result) => return result,
+                Poll::Pending => self.wait(),
+            }
+        }
+    }
+
+    /// Like [`read_page`](Self::read_page), but does not wait for the disk.
+    ///
+    /// Returns [`Poll::Pending`] if the page is not here yet. Call the function again after
+    /// [`wait`](Self::wait). Many callers can want the same page, and it is still read only once.
+    /// If the read fails, the first one who asks gets the error, and the next one starts again.
+    pub(crate) fn poll_page(&self, number: PageNo) -> Poll<Result<Page>> {
         let mut state = self.state.borrow_mut();
         state.check_usable()?;
         if u64::from(number.get()) > self.page_count.get() {
-            return Err(Error::Corrupt("a page number is past the end of the file"));
+            let message = "a page number is past the end of the file";
+            return Poll::Ready(Err(Error::Corrupt(message)));
         }
         if let Some(page) = state.cache.get(number) {
             state.stats.hits += 1;
-            return Ok(page);
+            return Poll::Ready(Ok(page));
         }
-        state.stats.misses += 1;
-
-        let mut page = self.empty_page();
-        let bytes = Rc::make_mut(&mut page);
-        if !state.wal.read_page(number, 0, bytes)? {
+        let read = state.reads.remove(&number).unwrap_or_else(|| {
+            state.stats.misses += 1;
             let offset = self.header.get().page_size.offset_of(number);
-            state
-                .file
-                .read_at(offset, bytes)
-                .map_err(|err| match err.kind() {
-                    ErrorKind::UnexpectedEof => Error::Corrupt("the file ends inside a page"),
-                    _ => Error::Io(err),
-                })?;
-        }
+            let from_log = state.wal.start_read(number, self.page_len());
+            from_log.unwrap_or_else(|| state.file.start_read(offset, self.page_len()))
+        });
+        let Poll::Ready(result) = read.poll() else {
+            state.reads.insert(number, read);
+            return Poll::Pending;
+        };
+        let page = result.map_err(|err| match err.kind() {
+            ErrorKind::UnexpectedEof => Error::Corrupt("the file ends inside a page"),
+            _ => Error::Io(err),
+        })?;
         state.cache.insert(number, Rc::clone(&page));
-        Ok(page)
+        Poll::Ready(Ok(page))
+    }
+
+    /// Waits until the disk has finished one more read.
+    ///
+    /// Returns at once if no page is on its way any more. A query that blocks also finishes the
+    /// reads of the others, so all of them can be over before somebody calls this function.
+    ///
+    /// If the disk cannot wait, the reads have failed, and their readers get the error.
+    pub(crate) fn wait(&self) {
+        let state = self.state.borrow();
+        let reads = state.reads.values();
+        let running: Vec<&Completion> = reads.filter(|read| !read.is_finished()).collect();
+        if !running.is_empty()
+            && let Err(err) = state.disk.wait()
+        {
+            for read in running {
+                read.finish(Err(io::Error::new(err.kind(), err.to_string())));
+            }
+        }
+    }
+
+    /// Returns a random number from the disk, so that a simulation can repeat it.
+    pub(crate) fn random(&self) -> u64 {
+        self.state.borrow().disk.random()
     }
 
     /// Creates a file for data that does not fit into memory and that nobody needs later.

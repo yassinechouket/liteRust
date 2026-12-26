@@ -101,6 +101,15 @@ impl Database {
         Ok(Rows::new(snapshot, program))
     }
 
+    /// Waits until the disk has finished one more read.
+    ///
+    /// Call it when [`Rows::poll_next`] returns [`Poll::Pending`](std::task::Poll::Pending) for
+    /// all queries that run at the same time, and then ask all of them again. It returns at once
+    /// if they do not have to wait any more. An error of the disk goes to the queries.
+    pub fn wait(&self) {
+        self.pager.wait();
+    }
+
     /// Runs one or more statements, and returns how many rows they changed.
     ///
     /// After an error, the later statements do not run. The changes of the earlier ones stay.
