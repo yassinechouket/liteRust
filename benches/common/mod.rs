@@ -151,11 +151,12 @@ impl Checksum {
 }
 
 /// The times of all rounds for one engine.
-struct Times(Vec<Duration>);
+#[derive(Default)]
+pub struct Times(pub Vec<Duration>);
 
 impl Times {
     /// Formats the median and the range, for one of `count` operations.
-    fn show(&mut self, count: u32) -> String {
+    pub fn show(&mut self, count: u32) -> String {
         self.0.sort_unstable();
         let time = |round: usize| self.0[round].as_secs_f64() * 1e6 / f64::from(count);
         let [low, middle, high] = [0, ROUNDS / 2, ROUNDS - 1].map(time);
