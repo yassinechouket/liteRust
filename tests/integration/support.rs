@@ -117,6 +117,8 @@ struct TestDiskState {
     cannot_open: Cell<bool>,
     /// Another connection runs this SQL just before somebody opens the file for the write lock.
     sql_before_lock: RefCell<Option<String>>,
+    /// Somebody writes this file just before the next exclusive lock on the database.
+    file_before_exclusive: RefCell<Option<(FileName, Vec<u8>)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +160,10 @@ impl TestDisk {
         self.0.files.read(FileName::Log)
     }
 
+    pub fn set_log(&self, bytes: Vec<u8>) {
+        self.0.files.write(FileName::Log, bytes);
+    }
+
     /// Returns all changes of the files, from the oldest to the newest.
     pub fn operations(&self) -> Vec<(FileName, Operation)> {
         self.0.log.borrow().clone()
@@ -182,6 +188,11 @@ impl TestDisk {
     /// Lets another connection change the database just before the next one becomes the writer.
     pub fn run_before_next_lock(&self, sql: &str) {
         *self.0.sql_before_lock.borrow_mut() = Some(sql.to_owned());
+    }
+
+    /// Lets SQLite change a file when we have given back one lock and do not have the next one.
+    pub fn write_before_exclusive_lock(&self, name: FileName, bytes: Vec<u8>) {
+        *self.0.file_before_exclusive.borrow_mut() = Some((name, bytes));
     }
 
     pub fn fail_after_reads(&self, reads: Option<usize>) {
@@ -276,6 +287,11 @@ impl File for TestFile {
     }
 
     fn try_lock(&mut self, lock: Lock) -> io::Result<bool> {
+        if (self.name, lock) == (FileName::Database, Lock::Exclusive)
+            && let Some((name, bytes)) = self.disk.0.file_before_exclusive.borrow_mut().take()
+        {
+            self.disk.0.files.write(name, bytes);
+        }
         self.file.try_lock(lock)
     }
 

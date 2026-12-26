@@ -18,7 +18,7 @@ pub use transaction::Snapshot;
 
 use crate::format::header::{self, AutoVacuum, DatabaseHeader, JournalMode, PageSize};
 use crate::format::page::{self, PageKind, PageNo};
-use crate::io::{Disk, File, FileName, RealDisk};
+use crate::io::{Disk, File, FileName, Lock, RealDisk};
 use crate::{Error, Result};
 use cache::PageCache;
 use transaction::{Access, Mark};
@@ -133,6 +133,10 @@ impl Pager {
     /// no special case. It uses the log, like all others.
     pub fn create(disk: Box<dyn Disk>, page_size: PageSize) -> Result<Self> {
         let mut file = disk.create(FileName::Database)?;
+        // SQLite could be using the empty file already.
+        if !file.try_lock(Lock::Exclusive)? {
+            return Err(Error::Locked);
+        }
         if file.size()? > 0 {
             return Err(Error::Unsupported(
                 "a new database needs an empty file, and this one has data",
