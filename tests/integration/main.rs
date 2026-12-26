@@ -11,6 +11,7 @@ mod pager;
 mod query;
 mod record;
 mod select;
+mod simulation;
 mod sql;
 mod support;
 mod transaction;

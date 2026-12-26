@@ -14,7 +14,6 @@
 //! the database.
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::ErrorKind;
 
 use super::Page;
@@ -22,7 +21,7 @@ use crate::Result;
 use crate::format::header::PageSize;
 use crate::format::page::PageNo;
 use crate::format::wal::{Checksum, FRAME_HEADER_LEN, HEADER_LEN, WalHeader};
-use crate::io::File;
+use crate::io::{Completion, File};
 
 /// The log as one transaction sees it.
 ///
@@ -159,11 +158,19 @@ impl Wal {
         Ok(true)
     }
 
+    /// Starts to read the first `len` bytes of a page. Returns `None` if the log lacks it.
+    pub(super) fn start_read(&mut self, page: PageNo, len: usize) -> Option<Completion> {
+        let (file, header) = (self.file.as_mut()?, self.header.as_ref()?);
+        let page_start = header.frame_offset(*self.index.get(&page)?) + FRAME_HEADER_LEN as u64;
+        Some(file.start_read(page_start, len))
+    }
+
     /// Adds a transaction, and waits until it is on the disk.
     ///
     /// The caller must have the lock for writing, and must have called
     /// [`refresh`](Self::refresh) after it got the lock. If the database reserves
-    /// bytes at the end of each page, `reserved` has them for all `pages`.
+    /// bytes at the end of each page, `reserved` has them for all `pages`. A new log needs a random
+    /// `salt`, which makes it different from every older one.
     ///
     /// # Errors
     ///
@@ -175,6 +182,7 @@ impl Wal {
         pages: &BTreeMap<PageNo, Page>,
         reserved: &HashMap<PageNo, Vec<u8>>,
         page_count: u32,
+        salt: u64,
     ) -> Result<()> {
         let (header, mut end) = match self.header {
             Some(header) if self.end.frames > 0 => (header, self.end),
@@ -182,7 +190,7 @@ impl Wal {
                 // An older log can still be on the disk, even if the file looks empty to us. Its
                 // frames become useless when the new header, with another salt, is safe. If they
                 // got new neighbours before that, a part of the old log could look valid.
-                let header = WalHeader::new(page_size, random_salt());
+                let header = WalHeader::new(page_size, salt.to_ne_bytes());
                 let (bytes, checksum) = header.to_bytes();
                 file.write_at(0, &bytes)?;
                 file.sync()?;
@@ -306,9 +314,4 @@ fn read(file: &mut dyn File, offset: u64, bytes: &mut [u8]) -> Result<bool> {
         Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
         Err(err) => Err(err.into()),
     }
-}
-
-/// The standard library has no random numbers, but it chooses random keys for its hashes.
-fn random_salt() -> [u8; 8] {
-    RandomState::new().build_hasher().finish().to_ne_bytes()
 }

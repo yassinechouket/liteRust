@@ -469,10 +469,11 @@ impl State {
             }
         }
         let file = self.disk.create(FileName::Log)?;
+        let salt = self.disk.random();
         let pages = self.cache.changed();
         let result = self
             .wal
-            .append(file, header.page_size, pages, &reserved, page_count);
+            .append(file, header.page_size, pages, &reserved, page_count, salt);
         if result.is_err() && !matches!(self.remove_failed_commit(), Ok(true)) {
             self.condition = Condition::Lost;
         }
@@ -531,6 +532,8 @@ impl State {
 
     /// Gives back all locks. After an error, we close the file, which does the same.
     fn release(&mut self) {
+        // The next snapshot can have newer versions of these pages.
+        self.reads.clear();
         if let Access::Write(mut lock) = mem::replace(&mut self.access, Access::None) {
             let _ = lock.unlock();
         }

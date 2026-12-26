@@ -1,8 +1,8 @@
 //! The record under a cursor.
 
-use std::borrow::Cow;
+use std::task::{Poll, ready};
 
-use crate::btree::read_record;
+use crate::btree::LongRecord;
 use crate::format::cell::Payload;
 use crate::format::record::{self, Field};
 use crate::pager::Pager;
@@ -17,50 +17,56 @@ use crate::{Error, Result};
 pub(super) struct CurrentRecord {
     is_known: bool,
     fields: Vec<Field>,
-    /// The whole record, if a part of it is on overflow pages.
-    joined: Option<Vec<u8>>,
+    /// The record, if a part of it is on overflow pages.
+    long: Option<LongRecord>,
 }
 
 impl CurrentRecord {
     /// Must be called when the cursor moves.
     pub(super) fn forget(&mut self) {
         self.is_known = false;
-        self.joined = None;
+        self.long = None;
     }
 
-    /// Returns the fields and the bytes of the record at `payload`, which is the current one.
-    fn read<'a>(
-        &'a mut self,
-        pager: &Pager,
-        payload: &Payload<'a>,
-    ) -> Result<(&'a [Field], &'a [u8])> {
-        if !self.is_known {
-            let record = read_record(pager, payload)?;
-            self.fields.clear();
-            for field in record::fields(&record)? {
-                self.fields.push(field?);
-            }
-            if let Cow::Owned(record) = record {
-                self.joined = Some(record);
-            }
-            self.is_known = true;
+    /// Finds all values of the record at `payload`, which is the current one.
+    ///
+    /// The parts of a long record stay here while the next one is on its way.
+    fn poll(&mut self, pager: &Pager, payload: &Payload<'_>) -> Poll<Result<()>> {
+        if self.is_known {
+            return Poll::Ready(Ok(()));
         }
-        let record = self.joined.as_deref().unwrap_or(payload.local);
-        Ok((&self.fields, record))
+        if self.long.is_none() && payload.first_overflow_page.is_some() {
+            self.long = Some(LongRecord::new(pager, payload)?);
+        }
+        if let Some(long) = &mut self.long {
+            ready!(long.poll(pager))?;
+        }
+        let record = self.long.as_ref().map_or(payload.local, LongRecord::bytes);
+        self.fields.clear();
+        for field in record::fields(record)? {
+            self.fields.push(field?);
+        }
+        self.is_known = true;
+        Poll::Ready(Ok(()))
+    }
+
+    /// Returns what [`poll`](Self::poll) has found, and the bytes of the record.
+    fn known<'a>(&'a self, payload: &Payload<'a>) -> (&'a [Field], &'a [u8]) {
+        let record = self.long.as_ref().map_or(payload.local, LongRecord::bytes);
+        (&self.fields, record)
     }
 
     /// Returns one value, or `None` if the record has fewer values.
-    pub(super) fn column<'a>(
+    pub(super) fn poll_column<'a>(
         &'a mut self,
         pager: &Pager,
         payload: &Payload<'a>,
         column: usize,
-    ) -> Result<Option<ValueRef<'a>>> {
-        let (fields, record) = self.read(pager, payload)?;
-        fields
-            .get(column)
-            .map(|field| field.value(record))
-            .transpose()
+    ) -> Poll<Result<Option<ValueRef<'a>>>> {
+        ready!(self.poll(pager, payload))?;
+        let (fields, record) = self.known(payload);
+        let field = fields.get(column);
+        Poll::Ready(field.map(|field| field.value(record)).transpose())
     }
 
     /// Returns all values, without decoding them yet.
@@ -69,13 +75,15 @@ impl CurrentRecord {
         pager: &Pager,
         payload: &Payload<'a>,
     ) -> Result<impl Iterator<Item = Result<ValueRef<'a>>>> {
-        let (fields, record) = self.read(pager, payload)?;
+        pager.wait_for(|| self.poll(pager, payload))?;
+        let (fields, record) = self.known(payload);
         Ok(fields.iter().map(|field| field.value(record)))
     }
 
     /// Returns the rowid at the end of an index entry.
     pub(super) fn rowid(&mut self, pager: &Pager, payload: &Payload<'_>) -> Result<i64> {
-        let (fields, record) = self.read(pager, payload)?;
+        pager.wait_for(|| self.poll(pager, payload))?;
+        let (fields, record) = self.known(payload);
         match fields.last().map(|field| field.value(record)).transpose()? {
             Some(ValueRef::Integer(rowid)) => Ok(rowid),
             _ => Err(Error::Corrupt("an index entry has no rowid")),

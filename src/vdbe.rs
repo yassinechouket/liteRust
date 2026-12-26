@@ -21,12 +21,12 @@ use std::cmp::Ordering;
 use std::iter;
 use std::mem;
 use std::rc::Rc;
+use std::task::{Poll, ready};
 
 use crate::btree::{self, IndexPosition, Position};
 use crate::format::cell::Payload;
 use crate::format::page::PageNo;
 use crate::format::record;
-use crate::io::random;
 use crate::pager::{Pager, Snapshot};
 use crate::sorter::{NUMBER_LEN, Sorter};
 use crate::value::{Affinity, KeyOrder, ValueRef};
@@ -120,6 +120,9 @@ impl Program {
 ///
 /// The machine only works when somebody asks for the next row. It then runs until the next
 /// `ResultRow` and pauses there. A large table never has to fit into memory.
+///
+/// The iterator waits for the disk when a page is missing. [`poll_next`](Self::poll_next) does
+/// not, so one thread can run many queries in turns.
 #[derive(Debug)]
 pub struct Rows<'db> {
     /// All rows come from this state, even if another connection changes the table.
@@ -140,14 +143,58 @@ impl<'db> Rows<'db> {
     pub fn columns(&self) -> &[String] {
         &self.machine.program.columns
     }
+
+    /// Returns the next row, or [`Poll::Pending`] if the disk must first read a page.
+    ///
+    /// The read goes on in the background. Work on something else, or call
+    /// [`Database::wait`](crate::Database::wait), and then call this function again.
+    ///
+    /// Only a scan of a table gives way like this. A search, a scan of an index, and a large sort
+    /// still wait for the disk here.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::task::Poll;
+    ///
+    /// let db = literust::Database::open("people.db")?;
+    /// let mut running = vec![db.query("SELECT name FROM users")?, db.query("SELECT name FROM pets")?];
+    /// loop {
+    ///     let mut waiting = Vec::new();
+    ///     for mut rows in running {
+    ///         loop {
+    ///             match rows.poll_next() {
+    ///                 Poll::Ready(Some(row)) => println!("{}", row?[0]),
+    ///                 Poll::Ready(None) => break,
+    ///                 Poll::Pending => {
+    ///                     waiting.push(rows);
+    ///                     break;
+    ///                 }
+    ///             }
+    ///         }
+    ///     }
+    ///     if waiting.is_empty() {
+    ///         break;
+    ///     }
+    ///     running = waiting;
+    ///     db.wait();
+    /// }
+    /// # Ok::<(), literust::Error>(())
+    /// ```
+    pub fn poll_next(&mut self) -> Poll<Option<Result<Vec<Value>>>> {
+        let mut access = Access::Read(self.snapshot.pager());
+        self.machine.run(&mut access).map(Result::transpose)
+    }
 }
 
 impl Iterator for Rows<'_> {
     type Item = Result<Vec<Value>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut access = Access::Read(self.snapshot.pager());
-        self.machine.run(&mut access).transpose()
+        let pager = self.snapshot.pager();
+        let mut access = Access::Read(pager);
+        let row = pager.wait_for(|| self.machine.run(&mut access));
+        row.transpose()
     }
 }
 
@@ -163,9 +210,10 @@ pub(crate) fn execute(program: Program, pager: &mut Pager) -> Result<u64> {
     let mut machine = Machine::new(program);
     let result = loop {
         match machine.run(&mut Access::Write(pager)) {
-            Ok(Some(_)) => {} // nobody wants the rows
-            Ok(None) => break Ok(machine.changed_rows),
-            Err(error) => break Err(error),
+            Poll::Ready(Ok(Some(_))) => {} // nobody wants the rows
+            Poll::Ready(Ok(None)) => break Ok(machine.changed_rows),
+            Poll::Ready(Err(error)) => break Err(error),
+            Poll::Pending => pager.wait(),
         }
     };
     if result.is_err() {
@@ -315,29 +363,32 @@ impl Cursor {
     }
 
     /// Moves to the first row. Returns false if there is none.
-    fn first(&mut self, pager: &Pager) -> Result<bool> {
-        match self {
-            Self::Table { .. } => self.position().first(pager),
+    ///
+    /// Only a table returns [`Poll::Pending`]. The next call then goes on with the same move.
+    fn poll_first(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+        Poll::Ready(match self {
+            Self::Table { .. } => return self.position().poll_first(pager),
             Self::Index { .. } => self.index_position().0.first(pager),
             Self::List { rows, current } => {
                 *current = 0;
                 Ok(!rows.is_empty())
             }
             Self::Sorter { .. } => self.sorter().first(pager),
-        }
+        })
     }
 
-    /// Moves to the next row. Returns false if there is none.
-    fn advance(&mut self, pager: &Pager) -> Result<bool> {
-        match self {
-            Self::Table { .. } => self.position().advance(pager),
+    /// Moves to the next row. Returns false if there is none. Waits like
+    /// [`poll_first`](Self::poll_first).
+    fn poll_advance(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+        Poll::Ready(match self {
+            Self::Table { .. } => return self.position().poll_advance(pager),
             Self::Index { .. } => self.index_position().0.advance(pager),
             Self::List { rows, current } => {
                 *current += 1;
                 Ok(*current < rows.len())
             }
             Self::Sorter { .. } => self.sorter().advance(),
-        }
+        })
     }
 
     /// Returns the current record, and what we know about it.
@@ -354,12 +405,12 @@ impl Cursor {
     }
 
     /// Returns one value of the current row or entry, or `None` if it has fewer values.
-    fn column(&mut self, pager: &Pager, column: usize) -> Result<Option<ValueRef<'_>>> {
+    fn poll_column(&mut self, pager: &Pager, column: usize) -> Poll<Result<Option<ValueRef<'_>>>> {
         if let Self::List { rows, current } = self {
-            return Ok(rows[*current].get(column).map(ValueRef::from));
+            return Poll::Ready(Ok(rows[*current].get(column).map(ValueRef::from)));
         }
         let (payload, record) = self.record()?;
-        record.column(pager, &payload, column)
+        record.poll_column(pager, &payload, column)
     }
 
     /// Returns the rowid of the current row, or the one at the end of an index entry.
@@ -410,23 +461,28 @@ impl Machine {
     }
 
     /// Runs until the next row, or until the end. After an error, the program is at its end.
-    fn run(&mut self, access: &mut Access<'_>) -> Result<Option<Vec<Value>>> {
-        let result = self.run_to_row(access);
+    ///
+    /// Also stops when a page is not here yet. The next call then goes on.
+    fn run(&mut self, access: &mut Access<'_>) -> Poll<Result<Option<Vec<Value>>>> {
+        let result = ready!(self.run_to_row(access));
         if !matches!(result, Ok(Some(_))) {
             self.next = self.program.code.len();
         }
-        result
+        Poll::Ready(result)
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "one arm for each instruction is easier to read than a function for each"
     )]
-    fn run_to_row(&mut self, access: &mut Access<'_>) -> Result<Option<Vec<Value>>> {
+    fn run_to_row(&mut self, access: &mut Access<'_>) -> Poll<Result<Option<Vec<Value>>>> {
         let registers = &mut self.registers;
         while let Some(insn) = self.program.code.get(self.next) {
-            self.next += 1;
             // An instruction that jumps gives the new address here.
+            //
+            // The address changes only at the end. So an instruction that has to wait for the
+            // disk runs again. What it has already done must not happen twice, so the cursor
+            // remembers it.
             let mut jump = None;
             match insn {
                 Insn::OpenRead { cursor, root } => {
@@ -501,12 +557,12 @@ impl Machine {
                         .push(access.pager(), key, row)?;
                 }
                 Insn::Rewind { cursor, if_empty } => {
-                    if !self.cursors[*cursor].first(access.pager())? {
+                    if !ready!(self.cursors[*cursor].poll_first(access.pager()))? {
                         jump = Some(*if_empty);
                     }
                 }
                 Insn::Next { cursor, if_more } => {
-                    if self.cursors[*cursor].advance(access.pager())? {
+                    if ready!(self.cursors[*cursor].poll_advance(access.pager()))? {
                         jump = Some(*if_more);
                     }
                 }
@@ -567,7 +623,7 @@ impl Machine {
                     let rowid = self.cursors[*index].rowid(access.pager())?;
                     let position = self.cursors[*table].position();
                     if !position.seek(access.pager(), rowid)? {
-                        return Err(WRONG_INDEX);
+                        return Poll::Ready(Err(WRONG_INDEX));
                     }
                 }
                 Insn::Column {
@@ -576,7 +632,8 @@ impl Machine {
                     default,
                     dest,
                 } => {
-                    let value = self.cursors[*cursor].column(access.pager(), *column)?;
+                    let value = self.cursors[*cursor].poll_column(access.pager(), *column);
+                    let value = ready!(value)?;
                     registers[*dest].assign(value.unwrap_or_else(|| default.into()));
                 }
                 Insn::Rowid { cursor, dest } => {
@@ -713,7 +770,8 @@ impl Machine {
                         value => value,
                     };
                     if !matches!(value, Value::Integer(_)) {
-                        return Err(Error::Invalid("datatype mismatch".to_owned()));
+                        let message = "datatype mismatch".to_owned();
+                        return Poll::Ready(Err(Error::Invalid(message)));
                     }
                     registers[*reg] = value;
                 }
@@ -732,7 +790,8 @@ impl Machine {
                     }
                 }
                 Insn::ResultRow { start, count } => {
-                    return Ok(Some(registers[*start..start + count].to_vec()));
+                    self.next += 1;
+                    return Poll::Ready(Ok(Some(registers[*start..start + count].to_vec())));
                 }
 
                 Insn::NewRowid { cursor, dest } => {
@@ -755,10 +814,10 @@ impl Machine {
                             Value::Integer(_) => "INT".to_owned(),
                             _ => value.type_name().to_ascii_uppercase(),
                         };
-                        return Err(Error::Constraint(format!(
+                        return Poll::Ready(Err(Error::Constraint(format!(
                             "cannot store {value_type} value in {} column {column}",
                             strict_type.name(),
-                        )));
+                        ))));
                     }
                 }
                 Insn::ShrinkReal { reg } => {
@@ -823,7 +882,7 @@ impl Machine {
                     let root = leave_tree(&mut self.cursors, *cursor);
                     let (_, order) = self.cursors[*cursor].index_position();
                     if !btree::delete_entry(access.pager_mut(), root, order, &entry)? {
-                        return Err(WRONG_INDEX);
+                        return Poll::Ready(Err(WRONG_INDEX));
                     }
                 }
                 Insn::CreateTree {
@@ -850,15 +909,13 @@ impl Machine {
                 Insn::ChangeSchema => access.pager_mut().mark_schema_changed()?,
                 Insn::Fail { message, undo } => {
                     self.undo = *undo;
-                    return Err(Error::Constraint(message.clone()));
+                    return Poll::Ready(Err(Error::Constraint(message.clone())));
                 }
                 Insn::Halt => break,
             }
-            if let Some(address) = jump {
-                self.next = address;
-            }
+            self.next = jump.unwrap_or(self.next + 1);
         }
-        Ok(None)
+        Poll::Ready(Ok(None))
     }
 }
 
@@ -947,7 +1004,7 @@ fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
     // The first entry is always different from the one before it.
     let mut different = vec![1; columns];
     let mut previous = Vec::new();
-    let mut found = cursor.first(pager)?;
+    let mut found = pager.wait_for(|| cursor.poll_first(pager))?;
     while found {
         rows += 1;
         if columns > 0 {
@@ -961,7 +1018,7 @@ fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
                 return Err(Error::Corrupt("an index entry has too few values"));
             }
         }
-        found = cursor.advance(pager)?;
+        found = pager.wait_for(|| cursor.poll_advance(pager))?;
     }
     if rows == 0 {
         return Ok(None);
@@ -994,7 +1051,7 @@ fn new_rowid(position: &mut Position, pager: &Pager) -> Result<i64> {
     }
     // The largest possible rowid is in use, so SQLite looks for a gap at random places.
     for _ in 0..ATTEMPTS {
-        let rowid = (random() >> 2).cast_signed() + 1;
+        let rowid = (pager.random() >> 2).cast_signed() + 1;
         if !position.seek(pager, rowid)? {
             return Ok(rowid);
         }
