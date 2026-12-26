@@ -1,13 +1,20 @@
-//! Code for `CREATE TABLE`.
+//! Code for `CREATE`, `DROP`, and `ANALYZE`.
 
-use super::expression::children;
+use std::rc::Rc;
+
+use super::expression::has_column;
+use super::index::{Index, IndexColumn, conflict_of, entry_of, key_columns, order_of};
 use super::table::{Table, type_name};
 use super::{Compiler, Row, Scope};
 use crate::format::page::PageNo;
-use crate::schema::{ObjectKind, SchemaObject};
-use crate::sql::ast::{ColumnConstraint, CreateTable, Expr, TableConstraint};
-use crate::value::{StrictType, unquoted_type};
-use crate::vdbe::{Insn, Program};
+use crate::schema::{
+    OLD_SCHEMA_TABLE, ObjectKind, SAMPLES_TABLE, SCHEMA_TABLE, STATISTICS_TABLE, Schema,
+};
+use crate::sql::ast::{
+    BinaryOp, ColumnConstraint, CreateIndex, CreateTable, Expr, TableConstraint,
+};
+use crate::value::{KeyOrder, StrictType, unquoted_type};
+use crate::vdbe::{CursorId, Insn, Program, Reg, Undo};
 use crate::{Error, Result, Value};
 
 /// SQLite has the same limit.
@@ -16,55 +23,332 @@ const MAX_COLUMNS: usize = 2000;
 /// Compiles a `CREATE TABLE`.
 ///
 /// A new table is an empty tree and a new row in `sqlite_schema`. This row has the text of the
-/// statement, and every later statement reads the columns from there.
-pub(super) fn create_table(create: &CreateTable, schema: &[SchemaObject]) -> Result<Program> {
+/// statement, and every later statement reads the columns from there. Each `UNIQUE` or
+/// `PRIMARY KEY` adds an index, which has no text of its own.
+pub(super) fn create_table(create: &CreateTable, schema: &Schema) -> Result<Program> {
     let mut compiler = Compiler::default();
     if name_is_free(create, schema)? {
-        check_definition(create)?;
-        let cursor = compiler.code.cursor();
-        compiler.code.emit(Insn::OpenWrite {
-            cursor,
-            root: PageNo::FIRST,
-        });
-        let rowid = compiler.code.register();
-        // The columns of `sqlite_schema`: type, name, tbl_name, rootpage, sql.
-        let row = compiler.code.registers(5);
-        compiler.code.load(Value::Text("table".to_owned()), row);
-        compiler
-            .code
-            .load(Value::Text(create.name.clone()), row + 1);
-        compiler
-            .code
-            .load(Value::Text(create.name.clone()), row + 2);
-        compiler.code.emit(Insn::CreateTree { dest: row + 3 });
-        compiler
-            .code
-            .load(Value::Text(create.text.clone()), row + 4);
-        compiler.code.emit(Insn::NewRowid {
-            cursor,
-            dest: rowid,
-        });
-        compiler.code.emit(Insn::Insert {
-            cursor,
-            rowid,
-            start: row,
-            count: 5,
-        });
+        let table = check_definition(create)?;
+        let name = &create.name;
+        let objects = compiler.open_schema();
+        compiler.create_object(objects, "table", name, name, Some(&create.text), None);
+        for (number, key) in (1..).zip(&table.unique_keys) {
+            let index = format!("{AUTOMATIC_INDEX}{name}_{number}");
+            compiler.create_object(objects, "index", &index, name, None, Some(order_of(key)));
+        }
         compiler.code.emit(Insn::ChangeSchema);
     }
     compiler.code.emit(Insn::Halt);
     Ok(compiler.code.finish(Vec::new()))
 }
 
-/// Returns false if the table exists and `IF NOT EXISTS` allows that.
-fn name_is_free(create: &CreateTable, schema: &[SchemaObject]) -> Result<bool> {
-    let name = &create.name;
+/// Compiles a `CREATE INDEX`: a new tree with one entry for each row that the table has now.
+pub(super) fn create_index(create: &CreateIndex, schema: &Schema) -> Result<Program> {
+    let mut compiler = Compiler::default();
+    let table = table_to_index(create, schema)?;
+    if index_name_is_free(create, schema)? {
+        let key = key_columns(&table, &create.columns)?;
+        if key.len() > MAX_COLUMNS {
+            return Err(Error::Invalid("too many columns in index".to_owned()));
+        }
+        let objects = compiler.open_schema();
+        let index = compiler.create_object(
+            objects,
+            "index",
+            &create.name,
+            &table.name,
+            Some(&create.text),
+            Some(order_of(&key)),
+        );
+        compiler.fill_index(index, &key, &table, create.unique)?;
+        compiler.code.emit(Insn::ChangeSchema);
+    }
+    compiler.code.emit(Insn::Halt);
+    Ok(compiler.code.finish(Vec::new()))
+}
+
+/// Compiles a `DROP INDEX`. It also deletes what `ANALYZE` has counted.
+pub(super) fn drop_index(name: &str, if_exists: bool, schema: &Schema) -> Result<Program> {
+    let mut objects = schema.objects.iter();
+    let index = objects
+        .find(|object| object.kind == ObjectKind::Index && object.name.eq_ignore_ascii_case(name));
+    let mut tables = Vec::new();
+    let mut compiler = Compiler::default();
+    if let Some(index) = index {
+        if index.sql.is_none() {
+            let message =
+                "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped";
+            return Err(Error::Invalid(message.to_owned()));
+        }
+        // An index can have the same name as a trigger, so the name alone is not enough.
+        let is_index = Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(equals("type", "index")),
+            right: Box::new(equals("name", &index.name)),
+        };
+        tables.push((Table::find(schema, SCHEMA_TABLE)?, is_index));
+        for name in [STATISTICS_TABLE, SAMPLES_TABLE] {
+            if has_table(schema, name) {
+                let table = Table::find_to_change(schema, name)?;
+                tables.push((table, equals("idx", &index.name)));
+            }
+        }
+        for (table, filter) in &tables {
+            compiler.delete_rows(table, Some(filter), false)?;
+        }
+        let root = index.root.ok_or(Error::Corrupt("an index has no tree"))?;
+        compiler.code.emit(Insn::DropTree { root });
+        compiler.code.emit(Insn::ChangeSchema);
+    } else if !if_exists {
+        return Err(Error::Invalid(format!("no such index: {name}")));
+    }
+    compiler.code.emit(Insn::Halt);
+    Ok(compiler.code.finish(Vec::new()))
+}
+
+/// Compiles an `ANALYZE`, which writes one row for each index into `sqlite_stat1`.
+///
+/// A table without an index also has a row, but only with its number of rows.
+pub(super) fn analyze(schema: &Schema) -> Result<Program> {
+    let mut old = None;
+    let mut tables = Vec::new();
+    for object in &schema.objects {
+        if object.kind == ObjectKind::Table && !is_reserved(&object.name) {
+            match Table::find(schema, &object.name) {
+                Ok(table) => tables.push(table),
+                Err(Error::Unsupported(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let mut compiler = Compiler::default();
+    let statistics = if has_table(schema, STATISTICS_TABLE) {
+        let table = &*old.insert(Table::find_to_change(schema, STATISTICS_TABLE)?);
+        compiler.delete_rows(table, None, false)?
+    } else {
+        let objects = compiler.open_schema();
+        let (name, text) = (STATISTICS_TABLE, "CREATE TABLE sqlite_stat1(tbl,idx,stat)");
+        let cursor = compiler.create_object(objects, "table", name, name, Some(text), None);
+        compiler.code.emit(Insn::ChangeSchema);
+        cursor
+    };
+    for table in &tables {
+        for index in &table.indexes {
+            let cursor = compiler.code.cursor();
+            compiler.code.emit(Insn::OpenIndex {
+                cursor,
+                root: index.root,
+                order: index.order(),
+            });
+            compiler.count(statistics, cursor, table, Some(index));
+        }
+        if table.indexes.is_empty() {
+            let cursor = compiler.code.cursor();
+            let root = table.root;
+            compiler.code.emit(Insn::OpenRead { cursor, root });
+            compiler.count(statistics, cursor, table, None);
+        }
+    }
+    compiler.code.emit(Insn::Halt);
+    Ok(compiler.code.finish(Vec::new()))
+}
+
+impl<'a> Compiler<'a> {
+    fn open_schema(&mut self) -> CursorId {
+        let cursor = self.code.cursor();
+        let root = PageNo::FIRST;
+        self.code.emit(Insn::OpenWrite { cursor, root });
+        cursor
+    }
+
+    /// Creates a tree and its row in `sqlite_schema`, and returns a cursor for the tree.
+    ///
+    /// The tree of an index has an order, and the tree of a table has none.
+    fn create_object(
+        &mut self,
+        objects: CursorId,
+        kind: &str,
+        name: &str,
+        table: &str,
+        text: Option<&str>,
+        order: Option<Rc<KeyOrder>>,
+    ) -> CursorId {
+        // The columns of `sqlite_schema`: type, name, tbl_name, rootpage, sql.
+        let row = self.code.registers(5);
+        self.code.load(Value::Text(kind.to_owned()), row);
+        self.code.load(Value::Text(name.to_owned()), row + 1);
+        self.code.load(Value::Text(table.to_owned()), row + 2);
+        let cursor = self.code.cursor();
+        self.code.emit(Insn::CreateTree {
+            cursor,
+            order,
+            dest: row + 3,
+        });
+        let text = text.map_or(Value::Null, |text| Value::Text(text.to_owned()));
+        self.code.load(text, row + 4);
+        self.append_row(objects, row, 5);
+        cursor
+    }
+
+    /// Adds a row to a table that has no indexes.
+    fn append_row(&mut self, cursor: CursorId, start: Reg, count: usize) {
+        let rowid = self.code.register();
+        self.code.emit(Insn::NewRowid {
+            cursor,
+            dest: rowid,
+        });
+        self.code.emit(Insn::Insert {
+            cursor,
+            rowid,
+            start,
+            count,
+            is_counted: false,
+        });
+    }
+
+    /// Adds an entry for each row of the table to a new index.
+    fn fill_index(
+        &mut self,
+        index: CursorId,
+        key: &[IndexColumn],
+        table: &'a Table,
+        is_unique: bool,
+    ) -> Result<()> {
+        let cursor = self.code.cursor();
+        let root = table.root;
+        self.code.emit(Insn::OpenRead { cursor, root });
+        let rowid = self.code.register();
+        let first = self.code.registers(table.columns.len());
+        let entry = entry_of(key, rowid, first);
+        self.for_each(cursor, |compiler, _| {
+            compiler.read_row(table, cursor, key, rowid, first);
+            if is_unique {
+                let is_free = compiler.code.label();
+                compiler.code.emit(Insn::JumpIfUnique {
+                    cursor: index,
+                    key: entry[..key.len()].to_vec(),
+                    target: is_free.address(),
+                });
+                compiler.code.emit(Insn::Fail {
+                    message: conflict_of(key, table),
+                    undo: Undo::Statement,
+                });
+                compiler.code.place(is_free);
+            }
+            compiler.code.emit(Insn::IndexInsert {
+                cursor: index,
+                entry,
+            });
+            Ok(())
+        })
+    }
+
+    /// Adds a row to `sqlite_stat1`, but not for an empty table.
+    fn count(
+        &mut self,
+        statistics: CursorId,
+        cursor: CursorId,
+        table: &Table,
+        index: Option<&Index>,
+    ) {
+        let row = self.code.registers(3);
+        let is_empty = self.code.label();
+        self.code.emit(Insn::Statistics {
+            cursor,
+            dest: row + 2,
+        });
+        self.code.emit(Insn::JumpIfNull {
+            reg: row + 2,
+            target: is_empty.address(),
+        });
+        self.code.load(Value::Text(table.name.clone()), row);
+        let index = index.map_or(Value::Null, |index| Value::Text(index.name.clone()));
+        self.code.load(index, row + 1);
+        self.append_row(statistics, row, 3);
+        self.code.place(is_empty);
+    }
+}
+
+/// The start of the name of an index that belongs to a constraint.
+const AUTOMATIC_INDEX: &str = "sqlite_autoindex_";
+
+fn is_reserved(name: &str) -> bool {
     let prefix = name.as_bytes().get(..7).unwrap_or_default();
-    if prefix.eq_ignore_ascii_case(b"sqlite_") {
+    prefix.eq_ignore_ascii_case(b"sqlite_")
+}
+
+fn check_not_reserved(name: &str) -> Result<()> {
+    if is_reserved(name) {
         let message = format!("object name reserved for internal use: {name}");
         return Err(Error::Invalid(message));
     }
-    let existing = schema.iter().find(|object| {
+    Ok(())
+}
+
+fn has_table(schema: &Schema, name: &str) -> bool {
+    let mut objects = schema.objects.iter();
+    objects.any(|object| object.name.eq_ignore_ascii_case(name))
+}
+
+fn equals(column: &str, text: &str) -> Expr {
+    Expr::Binary {
+        op: BinaryOp::Equal,
+        left: Box::new(Expr::Column {
+            table: None,
+            name: column.to_owned(),
+        }),
+        right: Box::new(Expr::Literal(Value::Text(text.to_owned()))),
+    }
+}
+
+/// Finds the table of a new index.
+fn table_to_index(create: &CreateIndex, schema: &Schema) -> Result<Table> {
+    let name = &create.table;
+    let mut objects = schema.objects.iter();
+    let is_view = objects
+        .any(|object| object.kind == ObjectKind::View && object.name.eq_ignore_ascii_case(name));
+    if is_view {
+        return Err(Error::Invalid("views may not be indexed".to_owned()));
+    }
+    let table = Table::find(schema, name).map_err(|error| match error {
+        // SQLite adds the name of the database here, which is always `main` for us.
+        Error::NoSuchTable(name) => Error::NoSuchTable(format!("main.{name}")),
+        other => other,
+    })?;
+    if table.root == PageNo::FIRST || is_reserved(&table.name) {
+        let name = if table.root == PageNo::FIRST {
+            OLD_SCHEMA_TABLE
+        } else {
+            &table.name
+        };
+        return Err(Error::Invalid(format!("table {name} may not be indexed")));
+    }
+    Ok(table)
+}
+
+/// Returns false if the index exists and `IF NOT EXISTS` allows that.
+fn index_name_is_free(create: &CreateIndex, schema: &Schema) -> Result<bool> {
+    let name = &create.name;
+    check_not_reserved(name)?;
+    let mut objects = schema.objects.iter();
+    let existing = objects.find(|object| {
+        object.kind != ObjectKind::Trigger && object.name.eq_ignore_ascii_case(name)
+    });
+    let message = match existing.map(|object| object.kind) {
+        None => return Ok(true),
+        Some(ObjectKind::Index) if create.if_not_exists => return Ok(false),
+        Some(ObjectKind::Index) => format!("index {name} already exists"),
+        Some(_) => format!("there is already a table named {name}"),
+    };
+    Err(Error::Invalid(message))
+}
+
+/// Returns false if the table exists and `IF NOT EXISTS` allows that.
+fn name_is_free(create: &CreateTable, schema: &Schema) -> Result<bool> {
+    let name = &create.name;
+    check_not_reserved(name)?;
+    let mut objects = schema.objects.iter();
+    let existing = objects.find(|object| {
         object.kind != ObjectKind::Trigger && object.name.eq_ignore_ascii_case(name)
     });
     let message = match existing.map(|object| object.kind) {
@@ -77,8 +361,8 @@ fn name_is_free(create: &CreateTable, schema: &[SchemaObject]) -> Result<bool> {
     Err(Error::Invalid(message))
 }
 
-/// Finds mistakes that would make the table unusable.
-fn check_definition(create: &CreateTable) -> Result<()> {
+/// Finds mistakes that would make the table unusable, and returns the table without a tree.
+fn check_definition(create: &CreateTable) -> Result<Table> {
     let invalid = |message| Err(Error::Invalid(message));
     let name = &create.name;
     if create.columns.len() > MAX_COLUMNS {
@@ -128,15 +412,14 @@ fn check_definition(create: &CreateTable) -> Result<()> {
     for check in &table.checks {
         compiler.check_names(check)?;
     }
-    Ok(())
+    Ok(table)
 }
 
-/// Accepts only one primary key, which must be the rowid. Everything else needs an index.
+/// Accepts only one primary key.
 fn check_keys(create: &CreateTable, table: &Table) -> Result<()> {
     let columns = create.columns.iter().flat_map(|column| &column.constraints);
-    let in_columns = columns
-        .clone()
-        .filter(|constraint| matches!(constraint, ColumnConstraint::PrimaryKey { .. }));
+    let in_columns =
+        columns.filter(|constraint| matches!(constraint, ColumnConstraint::PrimaryKey { .. }));
     let in_table = create
         .constraints
         .iter()
@@ -154,24 +437,5 @@ fn check_keys(create: &CreateTable, table: &Table) -> Result<()> {
             Error::Invalid(message.to_owned())
         });
     }
-    let has_unique = columns
-        .clone()
-        .any(|constraint| matches!(constraint, ColumnConstraint::Unique))
-        || create
-            .constraints
-            .iter()
-            .any(|constraint| matches!(constraint, TableConstraint::Unique(_)));
-    if has_unique {
-        return Err(Error::Unsupported("UNIQUE, which needs an index"));
-    }
-    if key_count == 1 && table.rowid_column.is_none() {
-        return Err(Error::Unsupported(
-            "a PRIMARY KEY that is not an INTEGER, which needs an index",
-        ));
-    }
     Ok(())
-}
-
-fn has_column(expr: &Expr) -> bool {
-    matches!(expr, Expr::Column { .. }) || children(expr).into_iter().any(has_column)
 }

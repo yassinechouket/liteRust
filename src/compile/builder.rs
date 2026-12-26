@@ -22,6 +22,8 @@ pub(super) struct Builder {
     cursor_count: usize,
     /// The address of each label, once it has one.
     labels: Vec<Option<Address>>,
+    /// How the program finds its rows, for `EXPLAIN QUERY PLAN`.
+    plan: Vec<String>,
 }
 
 impl Builder {
@@ -33,6 +35,10 @@ impl Builder {
     pub(super) fn load(&mut self, value: impl Into<Value>, dest: Reg) {
         let value = value.into();
         self.emit(Insn::Load { value, dest });
+    }
+
+    pub(super) fn add_to_plan(&mut self, detail: String) {
+        self.plan.push(detail);
     }
 
     pub(super) fn register(&mut self) -> Reg {
@@ -74,6 +80,7 @@ impl Builder {
             code: self.code,
             columns,
             register_count: self.register_count,
+            plan: self.plan,
         }
     }
 }

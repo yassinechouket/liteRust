@@ -798,7 +798,6 @@ fn unsupported_statements_say_what_is_missing() {
         ("SELECT * FROM d", "virtual"),
         ("SELECT * FROM w", "WITHOUT ROWID"),
         ("SELECT * FROM g", "not supported"),
-        ("EXPLAIN QUERY PLAN SELECT 1", "EXPLAIN QUERY PLAN"),
     ] {
         let error = run(&ours, sql).expect_err(sql);
         assert!(matches!(error, Error::Unsupported(_)), "{sql}: {error}");

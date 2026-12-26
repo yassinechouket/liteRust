@@ -95,7 +95,7 @@ while let Some(insn) = self.program.code.get(self.next) {
 }
 ```
 
-(This shows 3 of the 40 instructions. Queries need 26 of them, and step 7 adds the others.)
+(This shows 3 of the 52 instructions. Queries without an index need 26 of them, and steps 7 and 9 add the others.)
 
 Look at `ResultRow`. It just returns from the function. The next call continues at `self.next`, as if nothing had happened. So a query is a Rust `Iterator`, and `SELECT * FROM huge LIMIT 1` reads one row and not the whole table. In SQLite, the function with this job is `sqlite3_step`.
 

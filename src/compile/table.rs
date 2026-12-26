@@ -1,7 +1,8 @@
 //! What the compiler knows about a table.
 
+use super::index::{Index, IndexColumn, unique_keys};
 use crate::format::page::PageNo;
-use crate::schema::{OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, SchemaObject};
+use crate::schema::{OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, Schema};
 use crate::sql;
 use crate::sql::ast::{
     ColumnConstraint, ColumnDef, CreateTable, Expr, Statement, TableConstraint, UnaryOp,
@@ -37,6 +38,12 @@ pub(super) struct Table {
     /// The conditions after `CHECK`, which every row must fulfill.
     pub(super) checks: Vec<Expr>,
     pub(super) is_autoincrement: bool,
+    /// The keys of the constraints that have an index.
+    pub(super) unique_keys: Vec<Vec<IndexColumn>>,
+    /// The indexes, from the newest to the oldest.
+    pub(super) indexes: Vec<Index>,
+    /// How many rows there were at the last `ANALYZE`.
+    pub(super) row_count: Option<f64>,
 }
 
 /// A column of a table.
@@ -55,13 +62,25 @@ pub(super) struct Column {
 }
 
 impl Table {
+    /// Finds a table that a statement reads.
+    ///
+    /// A query can ignore an index that we do not understand. It only becomes slower.
+    pub(super) fn find(schema: &Schema, name: &str) -> Result<Self> {
+        let mut table = Self::without_indexes(schema, name)?;
+        table.indexes = Index::all_of(schema, &table)
+            .filter_map(Result::ok)
+            .collect();
+        Ok(table)
+    }
+
     /// Finds a table by its name, and reads its columns from its `CREATE TABLE` text.
-    pub(super) fn find(schema: &[SchemaObject], name: &str) -> Result<Self> {
+    fn without_indexes(schema: &Schema, name: &str) -> Result<Self> {
         let is_name = |known: &str| known.eq_ignore_ascii_case(name);
         if is_name(SCHEMA_TABLE) || is_name(OLD_SCHEMA_TABLE) {
             return Self::parse(PageNo::FIRST, SCHEMA_TABLE_SQL);
         }
         let object = schema
+            .objects
             .iter()
             .find(|object| {
                 matches!(object.kind, ObjectKind::Table | ObjectKind::View) && is_name(&object.name)
@@ -77,50 +96,42 @@ impl Table {
             .sql
             .as_deref()
             .ok_or(Error::Corrupt("a table has no CREATE TABLE text"))?;
-        Self::parse(root, sql)
+        let mut table = Self::parse(root, sql)?;
+        table.name.clone_from(&object.name);
+        let mut statistics = schema.statistics.iter();
+        let counted = statistics.find(|counted| counted.table.eq_ignore_ascii_case(name));
+        table.row_count = counted.and_then(|counted| counted.counts.first().copied());
+        Ok(table)
     }
 
     /// Finds a table whose rows a statement changes.
-    pub(super) fn find_to_change(schema: &[SchemaObject], name: &str) -> Result<Self> {
-        if schema
-            .iter()
-            .any(|object| object.kind == ObjectKind::View && object.name.eq_ignore_ascii_case(name))
-        {
+    ///
+    /// Here, every index counts, because each one must have an entry for every row.
+    pub(super) fn find_to_change(schema: &Schema, name: &str) -> Result<Self> {
+        let is_kind = |kind: ObjectKind| {
+            let mut objects = schema.objects.iter();
+            objects
+                .any(|object| object.kind == kind && object.table_name.eq_ignore_ascii_case(name))
+        };
+        if is_kind(ObjectKind::View) {
             let message = format!("cannot modify {name} because it is a view");
             return Err(Error::Invalid(message));
         }
-        let table = Self::find(schema, name)?;
+        let mut table = Self::without_indexes(schema, name)?;
         if table.root == PageNo::FIRST {
             let message = format!("table {OLD_SCHEMA_TABLE} may not be modified");
             return Err(Error::Invalid(message));
         }
-        for object in schema {
-            if object.table_name.eq_ignore_ascii_case(name) {
-                match object.kind {
-                    ObjectKind::Index => {
-                        return Err(Error::Unsupported("changing a table that has an index"));
-                    }
-                    ObjectKind::Trigger => {
-                        return Err(Error::Unsupported("changing a table that has a trigger"));
-                    }
-                    ObjectKind::Table | ObjectKind::View => {}
-                }
-            }
+        if is_kind(ObjectKind::Trigger) {
+            return Err(Error::Unsupported("changing a table that has a trigger"));
         }
+        table.indexes = Index::all_of(schema, &table).collect::<Result<_>>()?;
         Ok(table)
     }
 
     fn parse(root: PageNo, sql: &str) -> Result<Self> {
-        // The place of a syntax error would point into this text, and not into the query.
-        const UNREADABLE: Error =
-            Error::Unsupported("the CREATE TABLE text of the table has a part that we cannot read");
-
-        let statements = sql::parse(sql).map_err(|error| match error {
-            Error::Syntax { .. } => UNREADABLE,
-            other => other,
-        })?;
-        match statements.as_slice() {
-            [Statement::CreateTable(create)] => Self::new(root, create),
+        match parse_definition(sql)? {
+            Statement::CreateTable(create) => Self::new(root, &create),
             _ => Err(UNREADABLE),
         }
     }
@@ -154,21 +165,45 @@ impl Table {
                 TableConstraint::Unique(_) => {}
             }
         }
-        Ok(Self {
+        let mut table = Self {
             name: create.name.clone(),
             root,
             columns: columns?,
             rowid_column: rowid_column(create),
             checks,
             is_autoincrement,
-        })
+            unique_keys: Vec::new(),
+            indexes: Vec::new(),
+            row_count: None,
+        };
+        table.unique_keys = unique_keys(create, &table)?;
+        if create.strict {
+            table.refuse_null_keys(create);
+        }
+        Ok(table)
+    }
+
+    /// Adds `NOT NULL` to the primary key of a `STRICT` table.
+    ///
+    /// Other tables accept NULL there. This was a mistake in an old version of SQLite, and
+    /// existing files depend on it.
+    fn refuse_null_keys(&mut self, create: &CreateTable) {
+        for (column, definition) in self.columns.iter_mut().zip(&create.columns) {
+            let mut in_column = definition.constraints.iter();
+            let mut in_table = create.constraints.iter();
+            column.is_not_null |= in_column
+                .any(|constraint| matches!(constraint, ColumnConstraint::PrimaryKey { .. }))
+                || in_table.any(|constraint| {
+                    matches!(constraint, TableConstraint::PrimaryKey { columns, .. }
+                        if columns.iter().any(|key| key.name.eq_ignore_ascii_case(&column.name)))
+                });
+        }
     }
 
     /// Finds out what a name means. A column with the name `rowid` hides the real rowid.
     pub(super) fn resolve(&self, name: &str) -> Option<ColumnRef> {
         match self.column(name) {
-            Some(column) if self.rowid_column == Some(column) => Some(ColumnRef::Rowid),
-            Some(column) => Some(ColumnRef::Stored(column)),
+            Some(column) => Some(self.reference(column)),
             None => ROWID_NAMES
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(name))
@@ -176,10 +211,50 @@ impl Table {
         }
     }
 
-    fn column(&self, name: &str) -> Option<usize> {
+    /// Returns the number of the column with this name.
+    pub(super) fn column(&self, name: &str) -> Option<usize> {
         self.columns
             .iter()
             .position(|column| column.name.eq_ignore_ascii_case(name))
+    }
+
+    pub(super) fn reference(&self, column: usize) -> ColumnRef {
+        if self.rowid_column == Some(column) {
+            ColumnRef::Rowid
+        } else {
+            ColumnRef::Stored(column)
+        }
+    }
+
+    pub(super) fn affinity_of(&self, column: ColumnRef) -> Affinity {
+        match column {
+            ColumnRef::Rowid => Affinity::Integer,
+            ColumnRef::Stored(column) => self.columns[column].affinity,
+        }
+    }
+
+    pub(super) fn name_of(&self, column: ColumnRef) -> &str {
+        let column = match column {
+            ColumnRef::Rowid => self.rowid_column,
+            ColumnRef::Stored(column) => Some(column),
+        };
+        column.map_or("rowid", |column| &self.columns[column].name)
+    }
+}
+
+const UNREADABLE: Error =
+    Error::Unsupported("the database has a CREATE statement with a part that we cannot read");
+
+/// Parses the text of a table or an index from `sqlite_schema`.
+pub(super) fn parse_definition(sql: &str) -> Result<Statement> {
+    let mut statements = sql::parse(sql).map_err(|error| match error {
+        // The place of the error would point into this text, and not into the query.
+        Error::Syntax { .. } => UNREADABLE,
+        other => other,
+    })?;
+    match statements.len() {
+        1 => Ok(statements.remove(0)),
+        _ => Err(UNREADABLE),
     }
 }
 

@@ -3,10 +3,15 @@
 //! ```text
 //! table leaf      | record length | rowid | record ... | first overflow page |
 //! table interior  | left child | rowid |
+//! index leaf      | record length | record ... | first overflow page |
+//! index interior  | left child | record length | record ... | first overflow page |
 //! ```
 //!
 //! The lengths and rowids are varints. Page numbers use 4 bytes. The overflow
 //! page is present only when the record does not fit on the page.
+//!
+//! An index has no rowid of its own, because the last value of its record is the rowid of the
+//! table. Its interior cells are the same as its leaf cells, with a child in front of them.
 
 use crate::format::page::PageNo;
 use crate::format::varint;
@@ -22,17 +27,52 @@ const MAX_RECORD_LEN: u64 = 0x7fff_ffff;
 /// When SQLite deletes a cell, it writes 4 bytes about the free space into the gap.
 pub const MIN_LEN: usize = 4;
 
-/// A cell of a table leaf, which holds one row.
+/// The part of a record that is on the page, and the way to the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LeafCell<'page> {
-    /// The key of the row.
-    pub rowid: i64,
+pub struct Payload<'page> {
     /// The length of the whole record, including the part on overflow pages.
     pub record_len: usize,
     /// The start of the record, or all of it if there is no overflow page.
     pub local: &'page [u8],
     /// The page where the record continues.
     pub first_overflow_page: Option<PageNo>,
+}
+
+impl<'page> Payload<'page> {
+    /// Parses a record at the start of `bytes`. Also returns the bytes after it.
+    fn parse(
+        bytes: &'page [u8],
+        record_len: u64,
+        local_len: impl FnOnce(usize) -> usize,
+    ) -> Result<(Self, &'page [u8])> {
+        let record_len = Some(record_len)
+            .filter(|&len| len <= MAX_RECORD_LEN)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(Error::Corrupt("a record is longer than the format allows"))?;
+        let (local, mut rest) = bytes
+            .split_at_checked(local_len(record_len))
+            .ok_or(CUT_SHORT)?;
+        let mut first_overflow_page = None;
+        if local.len() < record_len {
+            first_overflow_page = Some(read_page_no(rest)?);
+            rest = &rest[4..];
+        }
+        let payload = Self {
+            record_len,
+            local,
+            first_overflow_page,
+        };
+        Ok((payload, rest))
+    }
+}
+
+/// A cell of a table leaf, which holds one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafCell<'page> {
+    /// The key of the row.
+    pub rowid: i64,
+    /// The record with the values.
+    pub payload: Payload<'page>,
     /// The number of bytes that the cell uses on the page.
     pub size: usize,
 }
@@ -45,27 +85,37 @@ impl<'page> LeafCell<'page> {
         let bytes = &bytes[used..];
         let (rowid, used) = varint::read(bytes).ok_or(CUT_SHORT)?;
         let bytes = &bytes[used..];
-
-        let record_len = Some(record_len)
-            .filter(|&len| len <= MAX_RECORD_LEN)
-            .and_then(|len| usize::try_from(len).ok())
-            .ok_or(Error::Corrupt("a record is longer than the format allows"))?;
-        let (local, rest) = bytes
-            .split_at_checked(local_len(record_len, usable_size))
-            .ok_or(CUT_SHORT)?;
-        let mut size = whole.len() - rest.len();
-        let mut first_overflow_page = None;
-        if local.len() < record_len {
-            first_overflow_page = Some(read_page_no(rest)?);
-            size += 4;
-        }
-
+        let (payload, rest) = Payload::parse(bytes, record_len, |len| local_len(len, usable_size))?;
         Ok(Self {
             rowid: rowid.cast_signed(),
-            record_len,
-            local,
-            first_overflow_page,
-            size: size.max(MIN_LEN),
+            payload,
+            size: (whole.len() - rest.len()).max(MIN_LEN),
+        })
+    }
+}
+
+/// A cell of an index page, which holds one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexCell<'page> {
+    /// The record with the values of the key and the rowid.
+    pub payload: Payload<'page>,
+    /// The number of bytes that the cell uses on the page, together with the child.
+    pub size: usize,
+}
+
+impl<'page> IndexCell<'page> {
+    /// Parses the cell at the start of `bytes`, which ends where the page ends.
+    ///
+    /// `child_len` is the length of the child in front of the entry: 4 on an interior page, and
+    /// 0 on a leaf.
+    pub fn parse(bytes: &'page [u8], child_len: usize, usable_size: usize) -> Result<Self> {
+        let entry = bytes.get(child_len..).ok_or(CUT_SHORT)?;
+        let (record_len, used) = varint::read(entry).ok_or(CUT_SHORT)?;
+        let local_len = |len| index_local_len(len, usable_size);
+        let (payload, rest) = Payload::parse(&entry[used..], record_len, local_len)?;
+        Ok(Self {
+            payload,
+            size: (bytes.len() - rest.len()).max(MIN_LEN),
         })
     }
 }
@@ -108,11 +158,24 @@ impl InteriorCell {
         varint::write(self.rowid.cast_unsigned(), &mut bytes);
         bytes
     }
+}
 
-    /// Changes the child in the bytes of a cell.
-    pub(crate) fn set_left_child(cell: &mut [u8], child: PageNo) {
-        cell[..4].copy_from_slice(&child.get().to_be_bytes());
-    }
+/// Reads the child from the bytes of an interior cell. Tables and indexes have it in the same
+/// place.
+pub(crate) fn left_child(cell: &[u8]) -> Result<PageNo> {
+    read_page_no(cell)
+}
+
+/// Changes the child in the bytes of an interior cell.
+pub(crate) fn set_left_child(cell: &mut [u8], child: PageNo) {
+    cell[..4].copy_from_slice(&child.get().to_be_bytes());
+}
+
+/// Returns the bytes of an interior cell: a child, and then the key.
+pub(crate) fn with_left_child(child: PageNo, key: &[u8]) -> Vec<u8> {
+    let mut cell = child.get().to_be_bytes().to_vec();
+    cell.extend_from_slice(key);
+    cell
 }
 
 fn read_page_no(bytes: &[u8]) -> Result<PageNo> {
@@ -128,7 +191,18 @@ fn read_page_no(bytes: &[u8]) -> Result<PageNo> {
 /// SQLite keeps the bytes that would not fill a whole overflow page on the leaf,
 /// unless that is more than a leaf cell may hold.
 pub fn local_len(record_len: usize, usable_size: usize) -> usize {
-    let max = usable_size - 35;
+    local_len_up_to(usable_size - 35, record_len, usable_size)
+}
+
+/// Returns how many bytes of a record stay on an index page.
+///
+/// The limit is lower than for a table, so that every page has space for at least four entries.
+/// With fewer entries, a search would exclude too little on each page.
+pub fn index_local_len(record_len: usize, usable_size: usize) -> usize {
+    local_len_up_to((usable_size - 12) * 64 / 255 - 23, record_len, usable_size)
+}
+
+fn local_len_up_to(max: usize, record_len: usize, usable_size: usize) -> usize {
     if record_len <= max {
         return record_len;
     }
@@ -150,8 +224,8 @@ mod tests {
         let bytes = b"\x0a\x03\x04\x00\x17\x01grace\x55, and then the next cell";
         let cell = LeafCell::parse(bytes, 4096).unwrap();
         assert_eq!(cell.rowid, 3);
-        assert_eq!(cell.local, b"\x04\x00\x17\x01grace\x55");
-        assert_eq!(cell.first_overflow_page, None);
+        assert_eq!(cell.payload.local, b"\x04\x00\x17\x01grace\x55");
+        assert_eq!(cell.payload.first_overflow_page, None);
     }
 
     #[test]

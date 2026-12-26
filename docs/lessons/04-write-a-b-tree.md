@@ -145,7 +145,7 @@ while let Some(Ancestor { page, position }) = ancestors.pop() {
 	if size <= capacity && size * 3 >= capacity {
 		return draft.write(pager);
 	}
-	let parent = Draft::read(pager, page)?;
+	let parent = Draft::read(pager, page, draft.tree)?;
 	draft = share_cells(pager, parent, position, draft)?;
 }
 store_root(pager, draft, levels)

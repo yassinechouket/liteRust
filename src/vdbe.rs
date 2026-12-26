@@ -14,14 +14,17 @@ pub use insn::{Address, CursorId, Insn, Reg, Undo};
 pub use operator::{Arithmetic, CompareOp, Comparison};
 pub use pattern::PatternKind;
 
+use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::iter;
 use std::mem;
+use std::rc::Rc;
 
-use crate::btree::{self, Position};
+use crate::btree::{self, IndexPosition, Position};
 use crate::format::page::PageNo;
 use crate::format::record;
 use crate::pager::{Pager, Snapshot};
-use crate::value::Affinity;
+use crate::value::{Affinity, KeyOrder};
 use crate::{Error, Result, Value};
 
 /// The longest text or blob in bytes, as in SQLite.
@@ -36,6 +39,8 @@ pub struct Program {
     pub columns: Vec<String>,
     /// How many registers the program needs.
     pub register_count: usize,
+    /// How the program finds its rows, with one text for each table that it reads.
+    pub plan: Vec<String>,
 }
 
 impl Program {
@@ -65,11 +70,38 @@ impl Program {
             }
             code.push(Insn::ResultRow { start: 0, count });
         }
+        Self::printer(code, &["addr", "opcode", "operands"])
+    }
+
+    /// Returns a program that prints the plan of this one, for `EXPLAIN QUERY PLAN`.
+    ///
+    /// SQLite has the same columns. It uses the numbers to show which part belongs to which.
+    #[must_use]
+    pub fn explain_plan(&self) -> Self {
+        let mut code = Vec::new();
+        for (id, detail) in (1..).zip(&self.plan) {
+            let row: [Value; 4] = [
+                Value::Integer(id),
+                Value::Integer(0),
+                Value::Integer(0),
+                Value::Text(detail.clone()),
+            ];
+            let count = row.len();
+            for (dest, value) in row.into_iter().enumerate() {
+                code.push(Insn::Load { value, dest });
+            }
+            code.push(Insn::ResultRow { start: 0, count });
+        }
+        Self::printer(code, &["id", "parent", "notused", "detail"])
+    }
+
+    fn printer(mut code: Vec<Insn>, columns: &[&str]) -> Self {
         code.push(Insn::Halt);
         Self {
             code,
-            columns: ["addr", "opcode", "operands"].map(str::to_owned).to_vec(),
-            register_count: 3,
+            columns: columns.iter().map(|&name| name.to_owned()).collect(),
+            register_count: columns.len(),
+            plan: Vec::new(),
         }
     }
 }
@@ -179,13 +211,19 @@ struct Machine {
     undo: Undo,
 }
 
-/// A place in a table or in a list of rows.
+/// A place in a table, in an index, or in a list of rows.
 #[derive(Debug)]
 enum Cursor {
     Table {
         position: Position,
         /// The decoded row. We decode it when a program reads its first column.
         row: Option<Vec<Value>>,
+    },
+    Index {
+        position: IndexPosition,
+        order: Rc<KeyOrder>,
+        /// The decoded entry, as for a table.
+        entry: Option<Vec<Value>>,
     },
     List {
         rows: Vec<Vec<Value>>,
@@ -201,6 +239,14 @@ impl Cursor {
         }
     }
 
+    fn index(root: PageNo, order: &Rc<KeyOrder>) -> Self {
+        Self::Index {
+            position: IndexPosition::new(root),
+            order: Rc::clone(order),
+            entry: None,
+        }
+    }
+
     /// Returns the place in the table, and forgets the row there because the place will change.
     fn position(&mut self) -> &mut Position {
         match self {
@@ -208,7 +254,40 @@ impl Cursor {
                 *row = None;
                 position
             }
-            Self::List { .. } => panic!("this instruction needs a table"),
+            _ => panic!("this instruction needs a table"),
+        }
+    }
+
+    /// The same as [`position`](Self::position) for an index.
+    fn index_position(&mut self) -> (&mut IndexPosition, &KeyOrder) {
+        match self {
+            Self::Index {
+                position,
+                order,
+                entry,
+            } => {
+                *entry = None;
+                (position, order)
+            }
+            _ => panic!("this instruction needs an index"),
+        }
+    }
+
+    /// Returns the root page, or `None` for a list.
+    fn root(&self) -> Option<PageNo> {
+        match self {
+            Self::Table { position, .. } => Some(position.root()),
+            Self::Index { position, .. } => Some(position.root()),
+            Self::List { .. } => None,
+        }
+    }
+
+    /// Leaves the current row or entry.
+    fn leave(&mut self) {
+        match self {
+            Self::Table { .. } => self.position().reset(),
+            Self::Index { .. } => self.index_position().0.reset(),
+            Self::List { .. } => {}
         }
     }
 
@@ -216,6 +295,7 @@ impl Cursor {
     fn first(&mut self, pager: &Pager) -> Result<bool> {
         match self {
             Self::Table { .. } => self.position().first(pager),
+            Self::Index { .. } => self.index_position().0.first(pager),
             Self::List { rows, current } => {
                 *current = 0;
                 Ok(!rows.is_empty())
@@ -227,6 +307,7 @@ impl Cursor {
     fn advance(&mut self, pager: &Pager) -> Result<bool> {
         match self {
             Self::Table { .. } => self.position().advance(pager),
+            Self::Index { .. } => self.index_position().0.advance(pager),
             Self::List { rows, current } => {
                 *current += 1;
                 Ok(*current < rows.len())
@@ -234,18 +315,44 @@ impl Cursor {
         }
     }
 
-    fn column(&mut self, pager: &Pager, column: usize, default: &Value) -> Result<Value> {
-        let row = match self {
+    /// Returns all values of the current row or entry.
+    fn values(&mut self, pager: &Pager) -> Result<&[Value]> {
+        Ok(match self {
             Self::List { rows, current } => &rows[*current],
             Self::Table { row: Some(row), .. } => row,
             Self::Table { position, row } => {
-                let record = position
-                    .record(pager)?
-                    .ok_or(Error::Corrupt("a cursor is not on a row"))?;
+                let record = position.record(pager)?.ok_or(NO_ROW)?;
                 row.insert(record::decode(&record)?)
             }
-        };
-        Ok(row.get(column).unwrap_or(default).clone())
+            Self::Index { entry: Some(e), .. } => e,
+            Self::Index {
+                position, entry, ..
+            } => entry.insert(position.entry(pager)?.ok_or(NO_ROW)?),
+        })
+    }
+
+    /// Returns the rowid of the current row, or the one at the end of an index entry.
+    fn rowid(&mut self, pager: &Pager) -> Result<i64> {
+        if let Self::Table { position, .. } = self {
+            return position.rowid().ok_or(NO_ROW);
+        }
+        match self.values(pager)?.last() {
+            Some(Value::Integer(rowid)) => Ok(*rowid),
+            _ => Err(Error::Corrupt("an index entry has no rowid")),
+        }
+    }
+
+    /// Compares the current entry of an index with a key.
+    fn compare(&mut self, pager: &Pager, key: &[Value]) -> Result<Ordering> {
+        self.values(pager)?;
+        match self {
+            Self::Index {
+                order,
+                entry: Some(entry),
+                ..
+            } => Ok(order.compare(entry, key)),
+            _ => panic!("this instruction needs an index"),
+        }
     }
 }
 
@@ -290,6 +397,14 @@ impl Machine {
                     access.pager_mut().begin_write()?;
                     self.cursors.push(Cursor::table(*root));
                 }
+                Insn::OpenIndex {
+                    cursor,
+                    root,
+                    order,
+                } => {
+                    debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
+                    self.cursors.push(Cursor::index(*root, order));
+                }
                 Insn::OpenList { cursor } => {
                     debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
                     self.cursors.push(Cursor::List {
@@ -305,8 +420,13 @@ impl Machine {
                     Cursor::List { rows, .. } => {
                         rows.push(registers[*start..start + count].to_vec());
                     }
-                    Cursor::Table { .. } => panic!("this instruction needs a list"),
+                    _ => panic!("this instruction needs a list"),
                 },
+                Insn::SortRowids { cursor } => {
+                    if let Cursor::List { rows, .. } = &mut self.cursors[*cursor] {
+                        rows.sort_unstable_by_key(|row| row[0].to_integer());
+                    }
+                }
                 Insn::Rewind { cursor, if_empty } => {
                     if !self.cursors[*cursor].first(access.pager())? {
                         jump = Some(*if_empty);
@@ -330,21 +450,65 @@ impl Machine {
                         jump = Some(*if_missing);
                     }
                 }
+                Insn::SeekFrom {
+                    cursor,
+                    rowid,
+                    after,
+                    if_none,
+                } => {
+                    let position = self.cursors[*cursor].position();
+                    if let Some(rowid) = first_rowid(&registers[*rowid], *after) {
+                        position.seek(access.pager(), rowid)?;
+                    } else {
+                        position.reset();
+                    }
+                    if position.rowid().is_none() {
+                        jump = Some(*if_none);
+                    }
+                }
+                Insn::SeekIndex {
+                    cursor,
+                    key,
+                    after,
+                    if_none,
+                } => {
+                    let key = values_of(registers, key);
+                    let (position, order) = self.cursors[*cursor].index_position();
+                    if !position.seek(access.pager(), order, &key, *after)? {
+                        jump = Some(*if_none);
+                    }
+                }
+                Insn::JumpIfPast {
+                    cursor,
+                    key,
+                    or_equal,
+                    target,
+                } => {
+                    let key = values_of(registers, key);
+                    let order = self.cursors[*cursor].compare(access.pager(), &key)?;
+                    if order.is_gt() || (*or_equal && order.is_eq()) {
+                        jump = Some(*target);
+                    }
+                }
+                Insn::FollowIndex { index, table } => {
+                    let rowid = self.cursors[*index].rowid(access.pager())?;
+                    let position = self.cursors[*table].position();
+                    if !position.seek(access.pager(), rowid)? {
+                        return Err(WRONG_INDEX);
+                    }
+                }
                 Insn::Column {
                     cursor,
                     column,
                     default,
                     dest,
                 } => {
-                    let cursor = &mut self.cursors[*cursor];
-                    registers[*dest] = cursor.column(access.pager(), *column, default)?;
+                    let row = self.cursors[*cursor].values(access.pager())?;
+                    registers[*dest] = row.get(*column).unwrap_or(default).clone();
                 }
                 Insn::Rowid { cursor, dest } => {
-                    let rowid = match &self.cursors[*cursor] {
-                        Cursor::Table { position, .. } => position.rowid(),
-                        Cursor::List { .. } => None,
-                    };
-                    registers[*dest] = rowid.map_or(Value::Null, Value::Integer);
+                    let rowid = self.cursors[*cursor].rowid(access.pager())?;
+                    registers[*dest] = Value::Integer(rowid);
                 }
                 Insn::RealAffinity { reg } => {
                     if let Value::Integer(_) = registers[*reg] {
@@ -420,6 +584,11 @@ impl Machine {
                 } => {
                     let found = registers[*reg].truth();
                     if found.map_or(*or_null, |found| found == *truth) {
+                        jump = Some(*target);
+                    }
+                }
+                Insn::JumpIfNull { reg, target } => {
+                    if registers[*reg] == Value::Null {
                         jump = Some(*target);
                     }
                 }
@@ -503,13 +672,13 @@ impl Machine {
                     rowid,
                     start,
                     count,
+                    is_counted,
                 } => {
                     let rowid = registers[*rowid].to_integer();
                     let record = record::encode(&registers[*start..start + count]);
-                    let root = leave_tables(&mut self.cursors, *cursor);
+                    let root = leave_tree(&mut self.cursors, *cursor);
                     btree::insert(access.pager_mut(), root, rowid, &record)?;
-                    // Page 1 has the list of tables, which are not rows of the user.
-                    self.changed_rows += u64::from(root != PageNo::FIRST);
+                    self.changed_rows += u64::from(*is_counted);
                 }
                 Insn::Delete {
                     cursor,
@@ -517,13 +686,60 @@ impl Machine {
                     is_counted,
                 } => {
                     let rowid = registers[*rowid].to_integer();
-                    let root = leave_tables(&mut self.cursors, *cursor);
+                    let root = leave_tree(&mut self.cursors, *cursor);
                     let found = btree::delete(access.pager_mut(), root, rowid)?;
                     self.changed_rows += u64::from(found && *is_counted);
                 }
-                Insn::CreateTree { dest } => {
-                    let root = btree::create(access.pager_mut())?;
+                Insn::JumpIfUnique {
+                    cursor,
+                    key,
+                    target,
+                } => {
+                    let key = values_of(registers, key);
+                    let cursor = &mut self.cursors[*cursor];
+                    let (position, order) = cursor.index_position();
+                    // NULL is not equal to anything, and not even to another NULL.
+                    if key.contains(&Value::Null)
+                        || !position.seek(access.pager(), order, &key, false)?
+                        || cursor.compare(access.pager(), &key)?.is_ne()
+                    {
+                        jump = Some(*target);
+                    }
+                }
+                Insn::IndexInsert { cursor, entry } => {
+                    let entry = values_of(registers, entry);
+                    let root = leave_tree(&mut self.cursors, *cursor);
+                    let (_, order) = self.cursors[*cursor].index_position();
+                    btree::insert_entry(access.pager_mut(), root, order, &entry)?;
+                }
+                Insn::IndexDelete { cursor, entry } => {
+                    let entry = values_of(registers, entry);
+                    let root = leave_tree(&mut self.cursors, *cursor);
+                    let (_, order) = self.cursors[*cursor].index_position();
+                    if !btree::delete_entry(access.pager_mut(), root, order, &entry)? {
+                        return Err(WRONG_INDEX);
+                    }
+                }
+                Insn::CreateTree {
+                    cursor,
+                    order,
+                    dest,
+                } => {
+                    debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
+                    let root = match order {
+                        None => btree::create(access.pager_mut())?,
+                        Some(_) => btree::create_index(access.pager_mut())?,
+                    };
+                    self.cursors.push(match order {
+                        None => Cursor::table(root),
+                        Some(order) => Cursor::index(root, order),
+                    });
                     registers[*dest] = Value::Integer(root.get().into());
+                }
+                Insn::DropTree { root } => btree::drop_index(access.pager_mut(), *root)?,
+                Insn::Statistics { cursor, dest } => {
+                    let statistics = statistics(&mut self.cursors[*cursor], access.pager())?;
+                    registers[*dest] = statistics.map_or(Value::Null, Value::Text);
                 }
                 Insn::ChangeSchema => access.pager_mut().mark_schema_changed()?,
                 Insn::Fail { message, undo } => {
@@ -540,16 +756,93 @@ impl Machine {
     }
 }
 
-/// Moves all cursors away from their rows, because a change can move the rows to other pages.
+const NO_ROW: Error = Error::Corrupt("a cursor is not on a row");
+
+/// A row and its index entries always change together, so only a damaged file has this error.
+const WRONG_INDEX: Error = Error::Corrupt("an index does not match its table");
+
+/// Moves the cursors of a tree away from their rows, because a change can move the rows to other
+/// pages.
 ///
-/// Returns the root page of the table that will change.
-fn leave_tables(cursors: &mut [Cursor], changed: CursorId) -> PageNo {
+/// Returns the root page of the tree that will change.
+fn leave_tree(cursors: &mut [Cursor], changed: CursorId) -> PageNo {
+    let root = cursors[changed].root().expect("only trees can change");
     for cursor in cursors.iter_mut() {
-        if let Cursor::Table { .. } = cursor {
-            cursor.position().reset();
+        if cursor.root() == Some(root) {
+            cursor.leave();
         }
     }
-    cursors[changed].position().root()
+    root
+}
+
+fn values_of(registers: &[Value], key: &[Reg]) -> Vec<Value> {
+    key.iter().map(|&reg| registers[reg].clone()).collect()
+}
+
+/// Returns the smallest rowid that is not smaller than a value, or `None` if there is none.
+///
+/// `after` also excludes an equal rowid. Texts and blobs are larger than all numbers.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the comparisons make sure that the real fits into an i64"
+)]
+fn first_rowid(value: &Value, after: bool) -> Option<i64> {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    match value {
+        Value::Integer(n) if after => n.checked_add(1),
+        Value::Integer(n) => Some(*n),
+        Value::Real(x) if *x < -LIMIT => Some(i64::MIN),
+        Value::Real(x) if *x < LIMIT => {
+            let whole = x.floor() as i64;
+            if after || x.fract() != 0.0 {
+                whole.checked_add(1)
+            } else {
+                Some(whole)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Counts the entries, and how many different keys there are for each number of columns.
+fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
+    let columns = match cursor {
+        Cursor::Index { order, .. } => order.columns.len(),
+        _ => 0, // only the number of rows matters
+    };
+    let mut rows: u64 = 0;
+    // The first entry is always different from the one before it.
+    let mut different = vec![1; columns];
+    let mut previous = Vec::new();
+    let mut found = cursor.first(pager)?;
+    while found {
+        rows += 1;
+        if columns > 0 {
+            for (i, count) in different.iter_mut().enumerate() {
+                if rows > 1 && cursor.compare(pager, &previous[..=i])?.is_ne() {
+                    *count += 1;
+                }
+            }
+            previous = cursor.values(pager)?.to_vec();
+            if previous.len() <= columns {
+                return Err(Error::Corrupt("an index entry has too few values"));
+            }
+        }
+        found = cursor.advance(pager)?;
+    }
+    if rows == 0 {
+        return Ok(None);
+    }
+    let averages = different.into_iter().map(|count| {
+        // SQLite rounds up, except if almost all keys are different.
+        match rows.div_ceil(count) {
+            2 if rows * 10 <= count * 11 => 1,
+            average => average,
+        }
+    });
+    let numbers = iter::once(rows).chain(averages);
+    let numbers: Vec<String> = numbers.map(|number| number.to_string()).collect();
+    Ok(Some(numbers.join(" ")))
 }
 
 /// Finds a rowid that no row has.

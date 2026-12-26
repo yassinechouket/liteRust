@@ -6,7 +6,7 @@ mod strict;
 
 use std::fmt;
 
-pub(crate) use compare::Collation;
+pub(crate) use compare::{Collation, KeyColumn, KeyOrder};
 pub(crate) use convert::{Affinity, unquoted_type};
 pub(crate) use strict::StrictType;
 

@@ -12,11 +12,15 @@
 //!
 //! The parent gets new keys, so it can now be too full or too empty itself. The same work
 //! continues there, and ends at the root at the latest.
+//!
+//! In a table tree, only the leaves hold rows, and the keys above them are copies. In an index
+//! tree, every cell is an entry of its own. So a key between two leaves must come down into the
+//! list of cells that are shared out, and another entry goes up in its place.
 
 use std::ops::Range;
 
-use crate::btree::{MAX_DEPTH, Node};
-use crate::format::cell::{InteriorCell, LeafCell};
+use crate::btree::{MAX_DEPTH, Node, TreeKind};
+use crate::format::cell::{self, InteriorCell, LeafCell};
 use crate::format::page::{self, PageKind, PageNo};
 use crate::pager::Pager;
 use crate::{Error, Result};
@@ -36,6 +40,7 @@ pub(super) struct Ancestor {
 #[derive(Debug)]
 pub(super) struct Draft {
     number: PageNo,
+    tree: TreeKind,
     /// The child for keys above the last cell, or `None` for a leaf.
     right_child: Option<PageNo>,
     pub(super) cells: Vec<Vec<u8>>,
@@ -45,6 +50,11 @@ impl Draft {
     pub(super) fn new(node: &Node) -> Result<Self> {
         let draft = Self {
             number: node.number,
+            tree: if node.header.kind.is_table() {
+                TreeKind::Table
+            } else {
+                TreeKind::Index
+            },
             right_child: node.right_child(),
             cells: (0..node.cells())
                 .map(|cell| Ok(node.whole_cell(cell)?.to_vec()))
@@ -56,15 +66,12 @@ impl Draft {
         Ok(draft)
     }
 
-    fn read(pager: &Pager, number: PageNo) -> Result<Self> {
-        Self::new(&Node::read(pager, number)?)
+    fn read(pager: &Pager, number: PageNo, tree: TreeKind) -> Result<Self> {
+        Self::new(&Node::read(pager, number, tree)?)
     }
 
     fn kind(&self) -> PageKind {
-        match self.right_child {
-            None => PageKind::TableLeaf,
-            Some(right_child) => PageKind::TableInterior { right_child },
-        }
+        page_kind(self.tree, self.right_child)
     }
 
     fn size(&self) -> usize {
@@ -78,7 +85,7 @@ impl Draft {
 
     fn child(&self, position: usize) -> Result<PageNo> {
         match self.cells.get(position) {
-            Some(cell) => Ok(InteriorCell::parse(cell)?.left_child),
+            Some(cell) => cell::left_child(cell),
             None => self
                 .right_child
                 .ok_or(Error::Corrupt("a leaf is above another page")),
@@ -87,7 +94,7 @@ impl Draft {
 
     fn set_child(&mut self, position: usize, child: PageNo) {
         match self.cells.get_mut(position) {
-            Some(cell) => InteriorCell::set_left_child(cell, child),
+            Some(cell) => cell::set_left_child(cell, child),
             None => self.right_child = Some(child),
         }
     }
@@ -96,6 +103,15 @@ impl Draft {
         let page = pager.change_page(self.number)?;
         page::write(self.number, page, self.kind(), &self.cells);
         Ok(())
+    }
+}
+
+fn page_kind(tree: TreeKind, right_child: Option<PageNo>) -> PageKind {
+    match (tree, right_child) {
+        (TreeKind::Table, None) => PageKind::TableLeaf,
+        (TreeKind::Table, Some(right_child)) => PageKind::TableInterior { right_child },
+        (TreeKind::Index, None) => PageKind::IndexLeaf,
+        (TreeKind::Index, Some(right_child)) => PageKind::IndexInterior { right_child },
     }
 }
 
@@ -115,7 +131,7 @@ pub(super) fn store(
         if size <= capacity && size * 3 >= capacity {
             return draft.write(pager);
         }
-        let parent = Draft::read(pager, page)?;
+        let parent = Draft::read(pager, page, draft.tree)?;
         draft = share_cells(pager, parent, position, draft)?;
     }
     store_root(pager, draft, levels)
@@ -127,12 +143,13 @@ fn store_root(pager: &mut Pager, mut root: Draft, levels: usize) -> Result<()> {
     if root.size() > root.capacity(root.number, page_len) {
         if levels == MAX_DEPTH {
             // The change would work, but nobody could read the table after it.
-            return Err(Error::Unsupported("a table tree with more than 20 levels"));
+            return Err(Error::Unsupported("a tree with more than 20 levels"));
         }
         // The tree grows at the top: all cells move to a new page, which is then split.
         let child = pager.allocate_page()?;
         let new_root = Draft {
             number: root.number,
+            tree: root.tree,
             right_child: Some(child),
             cells: Vec::new(),
         };
@@ -142,7 +159,7 @@ fn store_root(pager: &mut Pager, mut root: Draft, levels: usize) -> Result<()> {
     // The tree shrinks at the top: a root with only one child takes the child's cells.
     // On page 1, the database header can leave too little space for them.
     while let (Some(child), true) = (root.right_child, root.cells.is_empty()) {
-        let content = Draft::read(pager, child)?;
+        let content = Draft::read(pager, child, root.tree)?;
         if content.size() > content.capacity(root.number, page_len) {
             break;
         }
@@ -167,7 +184,10 @@ fn share_cells(
     let children = parent.cells.len() + 1;
     let count = children.min(SIBLINGS);
     let first = position.saturating_sub(1).min(children - count);
+    let tree = parent.tree;
     let is_leaf = child.right_child.is_none();
+    // The keys above the leaves of a table are copies, so nobody needs the old ones.
+    let has_copies = is_leaf && tree == TreeKind::Table;
     let capacity = page::capacity(child.number, child.kind(), pager.page_len());
 
     // Collect all cells in one list, from the smallest key to the largest.
@@ -185,16 +205,19 @@ fn share_cells(
         }
         let sibling = match child.take_if(|_| i == position) {
             Some(child) => child,
-            None => Draft::read(pager, number)?,
+            None => Draft::read(pager, number, tree)?,
         };
         if sibling.right_child.is_none() != is_leaf {
             return Err(Error::Corrupt("the leaves have different depths"));
         }
-        // Between two interior pages, the key of the parent becomes a normal cell. A leaf
-        // does not need it, because the rowid is already in its last row.
-        if let Some(left_child) = right_child {
-            let rowid = InteriorCell::parse(&parent.cells[i - 1])?.rowid;
-            cells.push(InteriorCell::new(left_child, rowid).to_bytes());
+        // The key between two children becomes a normal cell of their level.
+        if i > first && !has_copies {
+            let mut key = parent.cells[i - 1].clone();
+            match right_child {
+                Some(left_child) => cell::set_left_child(&mut key, left_child),
+                None => drop(key.drain(..4)), // a leaf has no children
+            }
+            cells.push(key);
         }
         numbers.push(number);
         cells.extend(sibling.cells);
@@ -202,7 +225,7 @@ fn share_cells(
     }
 
     let sizes: Vec<usize> = cells.iter().map(|cell| page::space_for(cell)).collect();
-    let ranges = distribute(&sizes, capacity, usize::from(!is_leaf));
+    let ranges = distribute(&sizes, capacity, usize::from(!has_copies));
     while numbers.len() < ranges.len() {
         numbers.push(pager.allocate_page()?);
     }
@@ -215,20 +238,21 @@ fn share_cells(
     for (i, (&number, range)) in numbers.iter().zip(&ranges).enumerate() {
         let mut page_right_child = right_child;
         if i + 1 < ranges.len() {
-            let rowid = if is_leaf {
-                LeafCell::parse(&cells[range.end - 1], pager.page_len())?.rowid
+            keys.push(if has_copies {
+                let last = LeafCell::parse(&cells[range.end - 1], pager.page_len())?;
+                InteriorCell::new(number, last.rowid).to_bytes()
             } else {
                 // The cell after the page moves up. Its child stays, as the right child.
-                let cell = InteriorCell::parse(&cells[range.end])?;
-                page_right_child = Some(cell.left_child);
-                cell.rowid
-            };
-            keys.push(InteriorCell::new(number, rowid).to_bytes());
+                let next = &cells[range.end];
+                if is_leaf {
+                    cell::with_left_child(number, next)
+                } else {
+                    page_right_child = Some(cell::left_child(next)?);
+                    cell::with_left_child(number, &next[4..])
+                }
+            });
         }
-        let kind = match page_right_child {
-            None => PageKind::TableLeaf,
-            Some(right_child) => PageKind::TableInterior { right_child },
-        };
+        let kind = page_kind(tree, page_right_child);
         let page = pager.change_page(number)?;
         page::write(number, page, kind, &cells[range.clone()]);
     }
@@ -242,8 +266,8 @@ fn share_cells(
 
 /// Decides which cells go to which page. Every size must fit on a page.
 ///
-/// `between` is the number of cells between two pages that move up to the parent: 0 for
-/// leaves, and 1 for interior pages.
+/// `between` is the number of cells between two pages that move up to the parent: 0 for the
+/// leaves of a table, and 1 for all other pages.
 fn distribute(sizes: &[usize], capacity: usize, between: usize) -> Vec<Range<usize>> {
     // First, fill the pages from the left. This gives the smallest number of pages.
     let mut pages = Vec::new();

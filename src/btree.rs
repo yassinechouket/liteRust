@@ -1,4 +1,6 @@
-//! Table B-trees: sorted rows, spread over many pages.
+//! B-trees: sorted rows or index entries, spread over many pages.
+//!
+//! This is a table tree:
 //!
 //! ```text
 //!                  [ 40 | 90 ]                interior page: rowids and children
@@ -7,14 +9,20 @@
 //! ```
 //!
 //! An interior cell holds a child and the largest rowid that the child may hold.
-//! Rowids above the last cell are in the right child.
+//! Rowids above the last cell are in the right child. [`IndexCursor`] shows an index tree.
 
 mod balance;
+mod index;
 mod write;
 
+pub use index::IndexCursor;
+pub(crate) use index::{
+    IndexPosition, create as create_index, delete as delete_entry, drop as drop_index,
+    insert as insert_entry,
+};
 pub use write::{create, delete, insert};
 
-use crate::format::cell::{InteriorCell, LeafCell};
+use crate::format::cell::{self, IndexCell, InteriorCell, LeafCell, Payload};
 use crate::format::page::{PageHeader, PageKind, PageNo};
 use crate::pager::{Page, Pager, Snapshot};
 use crate::{Error, Result};
@@ -54,8 +62,15 @@ pub(crate) struct Position {
 #[derive(Debug)]
 struct Level {
     node: Node,
-    /// The current row on a leaf, or the current child on an interior page.
+    /// The current row or entry on a leaf, or the current child on an interior page.
     position: usize,
+}
+
+/// What a tree stores. All pages of a tree have the same kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeKind {
+    Table,
+    Index,
 }
 
 impl<'db> TableCursor<'db> {
@@ -179,7 +194,7 @@ impl Position {
             return Ok(None);
         };
         let cell = leaf.node.leaf_cell(leaf.position)?;
-        read_record(pager, &cell).map(Some)
+        read_record(pager, &cell.payload).map(Some)
     }
 
     /// Leaves the current row, and gives back the pages on the way to it.
@@ -204,15 +219,7 @@ impl Position {
 
     /// Reads a page and adds it to the end of the path, at its first position.
     fn descend(&mut self, pager: &Pager, page: PageNo) -> Result<&mut Level> {
-        if self.path.len() == MAX_DEPTH {
-            return Err(Error::Corrupt("a table tree is too deep"));
-        }
-        let node = Node::read(pager, page)?;
-        if node.cells() == 0 && !self.path.is_empty() {
-            return Err(Error::Corrupt("a page below the root is empty"));
-        }
-        self.path.push(Level { node, position: 0 });
-        Ok(self.path.last_mut().expect("a level was just pushed"))
+        descend(&mut self.path, pager, page, TreeKind::Table)
     }
 
     /// Moves forward from any position to the nearest row.
@@ -243,6 +250,24 @@ impl Position {
     }
 }
 
+/// Reads a page and adds it to the end of a path, at its first position.
+fn descend<'a>(
+    path: &'a mut Vec<Level>,
+    pager: &Pager,
+    page: PageNo,
+    kind: TreeKind,
+) -> Result<&'a mut Level> {
+    if path.len() == MAX_DEPTH {
+        return Err(Error::Corrupt("a tree is too deep"));
+    }
+    let node = Node::read(pager, page, kind)?;
+    if node.cells() == 0 && !path.is_empty() {
+        return Err(Error::Corrupt("a page below the root is empty"));
+    }
+    path.push(Level { node, position: 0 });
+    Ok(path.last_mut().expect("a level was just pushed"))
+}
+
 impl Level {
     /// Returns true if this is a leaf, and its current row has this rowid.
     fn has_row(&self, rowid: i64) -> Result<bool> {
@@ -250,7 +275,7 @@ impl Level {
     }
 }
 
-/// One page of a table tree.
+/// One page of a tree.
 #[derive(Debug)]
 struct Node {
     number: PageNo,
@@ -259,11 +284,17 @@ struct Node {
 }
 
 impl Node {
-    fn read(pager: &Pager, number: PageNo) -> Result<Self> {
+    fn read(pager: &Pager, number: PageNo, kind: TreeKind) -> Result<Self> {
         let bytes = pager.read_page(number)?;
         let header = PageHeader::parse(number, &bytes)?;
-        if !header.kind.is_table() {
-            return Err(Error::Corrupt("a table tree contains an index page"));
+        match (kind, header.kind.is_table()) {
+            (TreeKind::Table, true) | (TreeKind::Index, false) => {}
+            (TreeKind::Table, false) => {
+                return Err(Error::Corrupt("a table tree contains an index page"));
+            }
+            (TreeKind::Index, true) => {
+                return Err(Error::Corrupt("an index tree contains a table page"));
+            }
         }
         Ok(Self {
             number,
@@ -279,8 +310,10 @@ impl Node {
     /// Returns the child for keys above the last cell, or `None` on a leaf.
     fn right_child(&self) -> Option<PageNo> {
         match self.header.kind {
-            PageKind::TableInterior { right_child } => Some(right_child),
-            _ => None,
+            PageKind::TableInterior { right_child } | PageKind::IndexInterior { right_child } => {
+                Some(right_child)
+            }
+            PageKind::TableLeaf | PageKind::IndexLeaf => None,
         }
     }
 
@@ -294,7 +327,7 @@ impl Node {
         match self.right_child() {
             None => Ok(None),
             Some(right_child) if position == self.cells() => Ok(Some(right_child)),
-            Some(_) => Ok(Some(self.interior_cell(position)?.left_child)),
+            Some(_) => cell::left_child(self.cell_bytes(position)?).map(Some),
         }
     }
 
@@ -330,11 +363,17 @@ impl Node {
         InteriorCell::parse(self.cell_bytes(index)?)
     }
 
+    fn index_cell(&self, index: usize) -> Result<IndexCell<'_>> {
+        let child_len = if self.right_child().is_some() { 4 } else { 0 };
+        IndexCell::parse(self.cell_bytes(index)?, child_len, self.bytes.len())
+    }
+
     /// Returns the bytes of a cell.
     fn whole_cell(&self, index: usize) -> Result<&[u8]> {
-        let size = match self.right_child() {
-            None => self.leaf_cell(index)?.size,
-            Some(_) => self.interior_cell(index)?.size,
+        let size = match self.header.kind {
+            PageKind::TableLeaf => self.leaf_cell(index)?.size,
+            PageKind::TableInterior { .. } => self.interior_cell(index)?.size,
+            PageKind::IndexLeaf | PageKind::IndexInterior { .. } => self.index_cell(index)?.size,
         };
         self.cell_bytes(index)?
             .get(..size)
@@ -355,25 +394,25 @@ impl Node {
 }
 
 /// Without this check, a small file with a loop of pages could use 2 GB of memory.
-fn check_record_len(pager: &Pager, cell: &LeafCell<'_>) -> Result<()> {
-    if cell.record_len as u64 > pager.page_count() * u64::from(pager.header().page_size.get()) {
+fn check_record_len(pager: &Pager, payload: &Payload<'_>) -> Result<()> {
+    if payload.record_len as u64 > pager.page_count() * u64::from(pager.header().page_size.get()) {
         return Err(Error::Corrupt("a record is larger than the file"));
     }
     Ok(())
 }
 
-/// Joins the parts of a record that are on the leaf and on overflow pages.
-fn read_record(pager: &Pager, cell: &LeafCell<'_>) -> Result<Vec<u8>> {
-    check_record_len(pager, cell)?;
-    let mut record = cell.local.to_vec();
-    let mut next = cell.first_overflow_page;
-    while record.len() < cell.record_len {
+/// Joins the parts of a record that are in the cell and on overflow pages.
+fn read_record(pager: &Pager, payload: &Payload<'_>) -> Result<Vec<u8>> {
+    check_record_len(pager, payload)?;
+    let mut record = payload.local.to_vec();
+    let mut next = payload.first_overflow_page;
+    while record.len() < payload.record_len {
         let number = next.ok_or(Error::Corrupt("a chain of overflow pages ends too early"))?;
         let page = pager.read_page(number)?;
         let (link, content) = page
             .split_first_chunk()
             .expect("a page has at least 480 bytes");
-        let missing = cell.record_len - record.len();
+        let missing = payload.record_len - record.len();
         record.extend_from_slice(&content[..missing.min(content.len())]);
         next = PageNo::new(u32::from_be_bytes(*link));
     }

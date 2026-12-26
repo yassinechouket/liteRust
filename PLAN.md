@@ -103,7 +103,7 @@ The project has three parts. You can stop after any step and still have somethin
 
 ### Step 9. Indexes and the planner
 
-- **Build.** `CREATE INDEX`, index B-trees, index maintenance on writes, and `EXPLAIN QUERY PLAN`.
+- **Build.** `CREATE INDEX`, `UNIQUE`, index B-trees, index maintenance on writes, `ANALYZE`, and `EXPLAIN QUERY PLAN`.
 - **Algorithms.** Multi-column key comparison, range scans, and cost estimates that choose between a scan and a search.
 - **Done when.** Results do not change when an index exists, and the page read count drops.
 

@@ -165,19 +165,24 @@ fn tables_shows_the_size_of_each_tree() {
     let sql = users().to_owned()
         + "CREATE TABLE empty(a);
            CREATE TABLE pairs(a PRIMARY KEY) WITHOUT ROWID;
-           CREATE VIEW adults AS SELECT * FROM users;";
+           CREATE VIEW adults AS SELECT * FROM users;
+           CREATE INDEX by_name ON users(name DESC);";
     let db = TempDb::create("cli_tables", &sql);
     let expected = "\
-table          root page  levels       rows
-sqlite_schema          1       1          4
+name           root page  levels       rows
+sqlite_schema          1       1          5
 users                  2       1          3
 empty                  3       1          0
 pairs          not supported: the table is WITHOUT ROWID
+by_name                5       1          3
 ";
     assert_eq!(
         stdout(&literust(&["tables", db.path().to_str().unwrap()])),
         expected
     );
+    // An entry is the name and the rowid.
+    let output = literust(&["dump", db.path().to_str().unwrap(), "BY_NAME"]);
+    assert_eq!(stdout(&output), "('linus', 2)\n('grace', 30)\n('ada', 1)\n");
 }
 
 #[test]
@@ -234,7 +239,7 @@ fn create_makes_an_empty_database() {
         "created a database with 1 page of 4096 bytes\n"
     );
     let expected = "\
-table          root page  levels       rows
+name           root page  levels       rows
 sqlite_schema          1       1          0
 ";
     assert_eq!(stdout(&literust(&["tables", path])), expected);
@@ -448,11 +453,11 @@ fn the_shell_sees_the_changes_of_other_programs() {
         writeln!(input, "{sql}").unwrap();
         lines.next().unwrap().unwrap()
     };
-    assert_eq!(ask("SELECT name FROM people LIMIT 1;"), "Ada");
+    assert_eq!(ask("SELECT name FROM people WHERE id = 1;"), "Ada");
     let conn = db.connect();
     conn.execute_batch("UPDATE people SET name = 'Eva'; CREATE TABLE new AS SELECT 5 AS a;")
         .unwrap();
-    assert_eq!(ask("SELECT name FROM people LIMIT 1;"), "Eva");
+    assert_eq!(ask("SELECT name FROM people WHERE id = 1;"), "Eva");
     assert_eq!(ask("SELECT a FROM new;"), "5");
     drop(input);
     assert!(child.wait().unwrap().success());
@@ -461,17 +466,41 @@ fn the_shell_sees_the_changes_of_other_programs() {
 #[test]
 fn the_shell_shows_programs_as_a_table() {
     let db = TempDb::create("cli_explain", PEOPLE);
-    let output = shell(db.path(), "EXPLAIN SELECT name FROM people;");
+    let output = shell(db.path(), "EXPLAIN SELECT height FROM people;");
     let expected = "\
 addr  opcode         operands
 0     OpenRead       cursor 0 = table at page 2
-1     Rewind         cursor 0 to the first row, if empty goto 5
-2     Column         r0 = cursor 0 column 1
-3     ResultRow      r0
-4     Next           cursor 0 to the next row, if found goto 2
-5     Halt
+1     Rewind         cursor 0 to the first row, if empty goto 6
+2     Column         r0 = cursor 0 column 2
+3     RealAffinity   r0 = real(r0)
+4     ResultRow      r0
+5     Next           cursor 0 to the next row, if found goto 2
+6     Halt
 ";
     assert_eq!(stdout(&output), expected);
+}
+
+#[test]
+fn the_shell_shows_plans_and_page_reads() {
+    let db = TempDb::create("cli_plans", PEOPLE);
+    let input = "\
+EXPLAIN QUERY PLAN SELECT photo FROM people WHERE name = 'Ada';
+.stats on
+SELECT id FROM people WHERE name = 'Ada';
+CREATE TABLE new(a);
+.stats off
+SELECT 1;";
+    // One page has the schema, and the other one has the index.
+    let expected = "\
+QUERY PLAN
+`--SEARCH people USING INDEX by_name (name=?)
+1
+pages: 2 used, 2 read from the files
+pages: ";
+    let output = shell(db.path(), input);
+    let text = stdout(&output);
+    assert!(text.starts_with(expected), "{text}");
+    assert!(text.ends_with(" read from the files\n1\n"), "{text}");
 }
 
 #[test]
@@ -516,7 +545,7 @@ error: 3 statements failed
     assert_eq!(output.status.code(), Some(1));
 
     // The rows before an error are still there.
-    let input = "SELECT abs(-9223372036854775807 + 1 - id) FROM people;";
+    let input = "SELECT abs(-9223372036854775807 + 1 - id) FROM people WHERE id > 0;";
     let output = shell(db.path(), input);
     let rows = "9223372036854775807\n";
     assert_eq!(str::from_utf8(&output.stdout), Ok(rows));

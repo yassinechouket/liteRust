@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 8 are finished. SQL can read and change one table at a time. The B-tree can read and change tables, but not indexes. A commit is safe against a crash.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 9 are finished. SQL can read and change one table at a time, and a planner chooses the index for it. A commit is safe against a crash.
 
 ## Layers
 
@@ -61,11 +61,11 @@ A layer is useful when the layer above it can forget something.
 
 The SQL layer has four parts. `sql::lexer` splits the text into tokens. `sql::parser` reads statements, and `sql::expression` reads expressions. `sql::print` writes a tree as SQL again. Several spellings give the same tree, so `compile` has fewer cases. The parser does not know which tables exist.
 
-The compiler has five parts. `compile::table` reads the columns and the rules of a table from its `CREATE TABLE` text. `compile::expression` writes the code for values and conditions. `compile::change` writes the code for `INSERT`, `UPDATE`, and `DELETE`, and `compile::create` the code for `CREATE TABLE`. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
+The compiler has seven parts. `compile::table` reads the columns and the rules of a table from its `CREATE TABLE` text, and `compile::index` does the same for an index. `compile::plan` chooses how to find the rows, and writes the loop around them. `compile::expression` writes the code for values and conditions. `compile::change` writes the code for `INSERT`, `UPDATE`, and `DELETE`, and `compile::create` the code for `CREATE`, `DROP INDEX`, and `ANALYZE`. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
 
 The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. The machine stops at each `ResultRow` and goes on when the caller asks for the next row. For a change, `vdbe::execute` runs the program to its end, and then commits or rolls back. The machine borrows the pager only while it runs. `vdbe::insn` lists the instructions. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
 
-The B-tree has two parts of its own. `btree::write` changes rows, and `btree::balance` splits and merges pages. After an error, they call `Pager::undo`, so a half-finished split is never committed.
+The B-tree has three parts of its own. `btree::write` changes rows, `btree::index` reads and changes index trees, and `btree::balance` splits and merges the pages of both kinds. After an error, they call `Pager::undo`, so a half-finished split is never committed.
 
 The pager has four parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages. `pager::wal` finds the newest version of a page in the log, and adds new ones. `pager::transaction` decides who may read and write, and holds the locks. The layout of the log is in `format::wal`.
 
@@ -117,6 +117,8 @@ enum Insn {
 	Column { cursor: usize, column: usize, default: Value, dest: usize },
 	ResultRow { start: usize, count: usize },
 	Next { cursor: usize, if_more: usize },
+	SeekIndex { cursor: usize, key: Vec<usize>, after: bool, if_none: usize },
+	FollowIndex { index: usize, table: usize },
 	Halt,
 	// ...
 }
@@ -127,7 +129,7 @@ enum Insn {
 `SELECT name FROM users WHERE age > 50` moves through the layers in this order:
 
 1. `sql` turns the text into an AST.
-2. `compile` looks up `users` in the schema, finds that its tree starts at page 2, and emits bytecode.
+2. `compile` looks up `users` in the schema, and finds that its tree starts at page 2. There is no index on `age`, so the planner chooses a scan. Then `compile` emits bytecode.
 3. `vdbe` runs the bytecode. `Rewind` asks for the first row.
 4. `btree` moves a cursor to the first cell of the leftmost leaf page.
 5. `pager` returns that page from the cache, or reads it through `io`.
@@ -135,11 +137,13 @@ enum Insn {
 
 [Lesson 0](lessons/00-big-picture.md) shows the real bytecode and the real bytes for this query.
 
+With an index on `age`, step 3 is different. `SeekIndex` jumps to the first entry after 50, and `FollowIndex` finds the row for each entry. [Lesson 9](lessons/09-indexes-and-the-planner.md) explains how the planner decides.
+
 ## Path of one change
 
 `UPDATE users SET age = age + 1 WHERE age > 50` goes down through the same layers:
 
-1. `compile` also reads the rules of the table, such as `NOT NULL`, and emits code that checks them.
+1. `compile` also reads the rules and the indexes of the table. It emits code that checks the rules, and that changes every index together with the table.
 2. `vdbe` runs the first loop, which collects the rowids of the right rows in a list.
 3. `vdbe` runs the second loop. For each rowid, it calculates the new row, checks the rules, and gives the record to `btree`.
 4. `btree` changes pages in the cache of the `pager`. The files stay as they were.

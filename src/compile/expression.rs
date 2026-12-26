@@ -15,7 +15,7 @@ use crate::{Error, Result, Value};
 const AGGREGATES: [&str; 6] = ["avg", "count", "group_concat", "string_agg", "sum", "total"];
 
 /// An operator between two operands, sorted by the code that it needs.
-enum Operator {
+pub(super) enum Operator {
     Arithmetic(Arithmetic),
     Compare(CompareOp),
     And,
@@ -45,6 +45,16 @@ impl From<BinaryOp> for Operator {
             BinaryOp::Divide => Self::Arithmetic(Arithmetic::Divide),
             BinaryOp::Remainder => Self::Arithmetic(Arithmetic::Remainder),
             BinaryOp::Concat => Self::Arithmetic(Arithmetic::Concat),
+        }
+    }
+}
+
+impl Operator {
+    /// Returns the comparison, or `None` for an operator of another kind.
+    pub(super) fn comparison(op: BinaryOp) -> Option<CompareOp> {
+        match Self::from(op) {
+            Self::Compare(op) => Some(op),
+            _ => None,
         }
     }
 }
@@ -187,8 +197,23 @@ impl Compiler<'_> {
     /// Reads a column of the current row.
     pub(super) fn column_into(&mut self, column: ColumnRef, dest: Reg) {
         let scope = self.scope.expect("the name was found in a table");
+        let affinity = scope.table.affinity_of(column);
         let cursor = match scope.row {
+            Row::Nowhere => panic!("there is no row to read"),
             Row::Cursor(cursor) => cursor,
+            Row::Entry { cursor, index } => {
+                let column = index.position(column);
+                self.code.emit(Insn::Column {
+                    cursor,
+                    column: column.expect("a covering index has all columns"),
+                    default: Value::Null,
+                    dest,
+                });
+                if affinity == Affinity::Real {
+                    self.code.emit(Insn::RealAffinity { reg: dest });
+                }
+                return;
+            }
             Row::Registers { rowid, first } => {
                 let from = match column {
                     ColumnRef::Rowid => rowid,
@@ -200,7 +225,6 @@ impl Compiler<'_> {
         let ColumnRef::Stored(column) = column else {
             return self.code.emit(Insn::Rowid { cursor, dest });
         };
-        let affinity = scope.table.columns[column].affinity;
         let default = scope.table.columns[column].default.clone();
         self.code.emit(Insn::Column {
             cursor,
@@ -506,6 +530,22 @@ impl Compiler<'_> {
         (left, left_reg): (&Expr, Reg),
         (right, right_reg): (&Expr, Reg),
     ) -> Result<Comparison> {
+        let (affinity, collation) = self.comparison_rules(left, right)?;
+        Ok(Comparison {
+            op,
+            left: left_reg,
+            right: right_reg,
+            affinity,
+            collation,
+        })
+    }
+
+    /// Chooses the affinity and the collation for a comparison.
+    pub(super) fn comparison_rules(
+        &self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<(Affinity, Collation)> {
         let affinity = match (self.affinity(left)?, self.affinity(right)?) {
             (Some(left), Some(right)) if left.is_numeric() || right.is_numeric() => {
                 Affinity::Numeric
@@ -522,25 +562,15 @@ impl Compiler<'_> {
                 found => found,
             }
         };
-        Ok(Comparison {
-            op,
-            left: left_reg,
-            right: right_reg,
-            affinity,
-            collation: collation.unwrap_or(Collation::Binary),
-        })
+        Ok((affinity, collation.unwrap_or(Collation::Binary)))
     }
 
     /// Returns the affinity of an expression. Only columns and casts have one.
     fn affinity(&self, expr: &Expr) -> Result<Option<Affinity>> {
         Ok(match expr {
             Expr::Column { table, name } => {
-                Some(match (self.resolve(table.as_deref(), name)?, self.scope) {
-                    (ColumnRef::Stored(column), Some(scope)) => {
-                        scope.table.columns[column].affinity
-                    }
-                    _ => Affinity::Integer,
-                })
+                let column = self.resolve(table.as_deref(), name)?;
+                self.scope.map(|scope| scope.table.affinity_of(column))
             }
             Expr::Cast { type_name, .. } => Some(Affinity::of_type(type_name)),
             Expr::Collate { value, .. } => self.affinity(value)?,
@@ -573,6 +603,16 @@ impl Compiler<'_> {
         }
     }
 
+    /// Adds all columns that an expression reads. Unknown names are an error later.
+    pub(super) fn used_columns(&self, expr: &Expr, used: &mut Vec<ColumnRef>) {
+        if let Expr::Column { table, name } = expr {
+            used.extend(self.resolve(table.as_deref(), name).ok());
+        }
+        for child in children(expr) {
+            self.used_columns(child, used);
+        }
+    }
+
     /// Finds the column with this name.
     pub(super) fn resolve(&self, table_name: Option<&str>, name: &str) -> Result<ColumnRef> {
         let found = self.scope.and_then(|scope| {
@@ -589,12 +629,34 @@ impl Compiler<'_> {
 
 /// Returns the truth value in `x IS TRUE`, which is not a normal comparison: 5 is not equal to
 /// 1, but `5 IS TRUE`.
-fn truth_operand(op: CompareOp, right: &Expr) -> Option<bool> {
+pub(super) fn truth_operand(op: CompareOp, right: &Expr) -> Option<bool> {
     match right {
         Expr::Boolean(truth) if matches!(op, CompareOp::Is | CompareOp::IsNot) => Some(*truth),
         Expr::Collate { value, .. } => truth_operand(op, value),
         _ => None,
     }
+}
+
+pub(super) fn has_column(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column { .. }) || children(expr).into_iter().any(has_column)
+}
+
+/// Returns true if the calculation of the value can end with an error.
+///
+/// Most functions never fail. A blob can fail as soon as something uses it as a text.
+pub(super) fn can_fail(expr: &Expr) -> bool {
+    const SAFE: [&str; 7] = [
+        "length", "lower", "ltrim", "rtrim", "trim", "typeof", "upper",
+    ];
+    let is_unsafe = match expr {
+        Expr::Call { name, .. } => !SAFE.iter().any(|safe| safe.eq_ignore_ascii_case(name)),
+        Expr::Like { .. } => true,
+        _ => false,
+    };
+    is_unsafe
+        || children(expr)
+            .into_iter()
+            .any(|child| matches!(child, Expr::Literal(Value::Blob(_))) || can_fail(child))
 }
 
 /// Returns true if `COLLATE` is anywhere in the expression.

@@ -289,8 +289,15 @@ impl Parser<'_> {
             }
             "WITH" => Err(Error::Unsupported("common table expressions")),
             "VALUES" => Err(Error::Unsupported("VALUES outside of INSERT")),
-            "ALTER" | "ANALYZE" | "ATTACH" | "DETACH" | "PRAGMA" | "REINDEX" | "RELEASE"
-            | "SAVEPOINT" | "VACUUM" => Err(Error::Unsupported("this statement")),
+            "ANALYZE" => {
+                self.advance();
+                if is_name(self.peek()) {
+                    return Err(Error::Unsupported("ANALYZE for only one table or index"));
+                }
+                Ok(Statement::Analyze)
+            }
+            "ALTER" | "ATTACH" | "DETACH" | "PRAGMA" | "REINDEX" | "RELEASE" | "SAVEPOINT"
+            | "VACUUM" => Err(Error::Unsupported("this statement")),
             _ => Err(self.unexpected("a statement")),
         }
     }
@@ -571,17 +578,22 @@ impl Parser<'_> {
             return Err(self.unexpected("TABLE or INDEX"));
         }
         let if_not_exists = self.if_not_exists()?;
+        let start = self.tokens[self.at].1.start;
         let name = self.object_name()?;
         self.expect_keyword("ON")?;
         let table = self.name()?;
         let columns = self.indexed_columns()?;
         self.refuse(&["WHERE"], "indexes with WHERE")?;
+        // SQLite also keeps the spaces and comments before the semicolon.
+        let end = self.tokens[self.at].1.start;
+        let kind = if unique { "UNIQUE INDEX" } else { "INDEX" };
         Ok(Statement::CreateIndex(CreateIndex {
             unique,
             if_not_exists,
             name,
             table,
             columns,
+            text: format!("CREATE {kind} {}", &self.sql[start..end]),
         }))
     }
 

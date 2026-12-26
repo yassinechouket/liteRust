@@ -78,6 +78,7 @@ impl Display for Statement {
                 flag(f, *if_exists, "IF EXISTS ")?;
                 Name(name).fmt(f)
             }
+            Self::Analyze => f.write_str("ANALYZE"),
             Self::Begin(mode) => f.write_str(match mode {
                 TransactionMode::Deferred => "BEGIN",
                 TransactionMode::Immediate => "BEGIN IMMEDIATE",
