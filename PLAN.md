@@ -107,6 +107,12 @@ The project has three parts. You can stop after any step and still have somethin
 - **Algorithms.** Multi-column key comparison, range scans, and cost estimates that choose between a scan and a search.
 - **Done when.** Results do not change when an index exists, and the page read count drops.
 
+### Step 9b. Make it faster
+
+- **Build.** Nothing new for a user. The same queries need less time.
+- **Algorithms.** Measure, profile, change one thing, and measure again. Lazy decoding of records, and comparisons without copies.
+- **Done when.** The tests still pass, and each change that stays has a measured effect.
+
 ### Step 10. Sort, group, and join
 
 - **Build.** `ORDER BY`, aggregates, `GROUP BY`, and inner joins.

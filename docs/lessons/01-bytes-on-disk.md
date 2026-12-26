@@ -171,9 +171,9 @@ enum PageKind {
 
 **Parse once, then trust the type.** Page number 0 means "no page". `PageNo` wraps a `NonZeroU32`, so a function that receives a `PageNo` never checks for 0 again. `Option<PageNo>` is also as small as a `u32`, because Rust uses 0 for `None`.
 
-**A slice as a cursor.** `decode` keeps two slices, `types` and `body`, and makes each one shorter as it reads. No offset arithmetic is left to get wrong.
+**A slice as a cursor.** `Fields` keeps the rest of the header in the slice `types`, and makes it shorter as it reads. The end of the header is then the end of the slice, so no code can read past it.
 
-**Lengths from a file are not trusted.** A damaged file can claim that a text has 2^60 bytes. `split_at_checked` returns `None` when the bytes do not exist, and the parser allocates memory only after that check.
+**Lengths from a file are not trusted.** A damaged file can claim that a text has 2^60 bytes. `Fields` compares each length with the end of the record, and only then can a value allocate memory.
 
 **`try_from` or `as`.** `as` cuts a number that does not fit and says nothing. `u8::try_from(300)` returns an error. Clippy reports a risky `as` in this project.
 

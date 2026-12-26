@@ -99,7 +99,7 @@ while let Some(insn) = self.program.code.get(self.next) {
 
 Look at `ResultRow`. It just returns from the function. The next call continues at `self.next`, as if nothing had happened. So a query is a Rust `Iterator`, and `SELECT * FROM huge LIMIT 1` reads one row and not the whole table. In SQLite, the function with this job is `sqlite3_step`.
 
-A cursor decodes its row only once, when the program reads the first column. The next `Column` takes the value from memory.
+When the program reads the first column, the cursor finds the place of every value in the row, but only once. Each `Column` then decodes just its own value. [Lesson 9b](09b-make-it-faster.md) shows how much time this saves.
 
 ## Algorithm 1. Code generation in one pass
 
