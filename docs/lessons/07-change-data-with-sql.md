@@ -118,12 +118,15 @@ addr  opcode         operands
 6     Rowid          r0 = cursor 0 rowid
 7     Append         cursor 1 += r0
 8     Next           cursor 0 to the next row, if found goto 3
-9     Rewind         cursor 1 to the first row, if empty goto 13
-10    Column         r0 = cursor 1 column 0
-11    Delete         cursor 0 rowid r0
-12    Next           cursor 1 to the next row, if found goto 10
-13    Halt
+9     SortRowids     cursor 1
+10    Rewind         cursor 1 to the first row, if empty goto 14
+11    Column         r0 = cursor 1 column 0
+12    Delete         cursor 0 rowid r0
+13    Next           cursor 1 to the next row, if found goto 11
+14    Halt
 ```
+
+(`SortRowids` came with [step 9](09-indexes-and-the-planner.md). It matters only if the first pass uses an index.)
 
 The list has a second advantage. A change can split and merge pages, so a cursor would have to find its place again after each change. Here, no scan is open while the tree changes.
 
@@ -194,13 +197,13 @@ A new table needs two things: an empty tree, and a row in `sqlite_schema` that s
 literust> EXPLAIN CREATE TABLE toys(name);
 addr  opcode         operands
 0     OpenWrite      cursor 0 = table at page 1
-1     Load           r1 = 'table'
-2     Load           r2 = 'toys'
-3     Load           r3 = 'toys'
-4     CreateTree     r4 = page of a new tree
-5     Load           r5 = 'CREATE TABLE toys(name)'
-6     NewRowid       r0 = new rowid for cursor 0
-7     Insert         cursor 0 rowid r0 = r1 to r5
+1     Load           r0 = 'table'
+2     Load           r1 = 'toys'
+3     Load           r2 = 'toys'
+4     CreateTree     cursor 1 = new tree, r3 = its page
+5     Load           r4 = 'CREATE TABLE toys(name)'
+6     NewRowid       r5 = new rowid for cursor 0
+7     Insert         cursor 0 rowid r5 = r0 to r4
 8     ChangeSchema
 9     Halt
 ```

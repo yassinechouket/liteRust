@@ -28,7 +28,7 @@ cargo run -q -- dump labs/tree.db users
 The first three `literust` commands print this. Another version of SQLite may choose other page numbers.
 
 ```text
-table          root page  levels       rows
+name           root page  levels       rows
 sqlite_schema          1       1          2
 users                  2       3     999001
 notes                  3       1          2
