@@ -181,7 +181,7 @@ But it was wrong, and an independent review found the case:
 2. liteRust saves its first change and creates the log. SQLite does not look for a log again before its transaction ends.
 3. SQLite makes a change, uses a journal, and crashes. Now both files are there.
 
-liteRust then showed 476 rows of a transaction that was never committed. It could even lose its own commit. SQLite may skip the check, because it needs an exclusive lock to change the mode. We do not have this lock, so the reason why SQLite is right was missing. I removed the change. The new test `a_known_log_does_not_hide_a_new_journal` describes the danger.
+liteRust then showed 476 rows of a transaction that was never committed. It could even lose its own commit. SQLite may skip the check, because it needs an exclusive lock to change the mode. We did not have this lock, so the reason why SQLite is right was missing. I removed the change. The new test `a_known_log_does_not_hide_a_new_journal` describes the danger.
 
 **A faster program can be wrong in a way that no benchmark shows.** If you copy a shortcut, copy the condition that makes it safe as well.
 
@@ -205,7 +205,7 @@ The tests of the earlier steps do most of the work, because no result may change
 
 **Planted bugs.** I put 17 small mistakes into the new code, one at a time. The tests missed two at first: a search that accepts the entry of another row, and an entry that is too short. The second and the last test of the table now notice them.
 
-**An independent review** ran the old and the new code on 4,701 damaged databases. There was no crash and no different result, except where the new code reads less. It also found the journal problem, and an older one, which is now under "What is missing" in [lesson 8](08-transactions-and-recovery.md#what-is-missing).
+**An independent review** ran the old and the new code on 4,701 damaged databases. There was no crash and no different result, except where the new code reads less. It also found the journal problem, and an older one: liteRust created its first log without an exclusive lock. This is fixed now, and [lesson 8](08-transactions-and-recovery.md#the-first-log) explains it. We still look for a journal each time, because on Linux and macOS, SQLite does not see our locks.
 
 ## What is missing
 

@@ -11,13 +11,17 @@
 //!
 //! A writer only adds frames at the end of the log, so it does not disturb any reader. A
 //! checkpoint changes the database file itself, so it needs the file for itself.
+//!
+//! The first commit to a database with a rollback journal needs it too, because that commit
+//! creates the log. SQLite looks for a log only when it starts to read. A connection that is
+//! already reading would go on without the log, and one of the two changes would be lost.
 
 use std::collections::HashMap;
 use std::mem;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Condition, Pager, State, has_hot_journal};
+use super::{Condition, Pager, State, has_data, has_hot_journal};
 use crate::format::header::{self, DatabaseHeader, JournalMode};
 use crate::format::page::PageNo;
 use crate::io::{File, FileName, Lock};
@@ -207,9 +211,13 @@ impl Pager {
     /// After an error, nothing is saved, and the transaction is still open. You can call this
     /// function again, or [`rollback`](Self::rollback).
     ///
-    /// There is one exception. The error can come so late that the log already has the complete
+    /// There are two exceptions. The error can come so late that the log already has the complete
     /// transaction. If we then cannot remove it, the changes may be saved or not. Every later
     /// call fails, and you must open the database again to find out.
+    ///
+    /// The other one is only possible for the first change of a database with a rollback journal.
+    /// We must change our lock, and another program can be faster, or the disk can fail. This
+    /// undoes the transaction, and [`in_transaction`](Self::in_transaction) then returns false.
     pub fn commit(&mut self) -> Result<()> {
         if !self.state.get_mut().cache.changed().is_empty() {
             self.save_changes()?;
@@ -224,6 +232,17 @@ impl Pager {
     }
 
     fn save_changes(&mut self) -> Result<()> {
+        let state = self.state.get_mut();
+        if state.needs_first_log()? {
+            match state.lock_for_first_log() {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::Locked),
+                Err(err) => {
+                    self.rollback();
+                    return Err(err);
+                }
+            }
+        }
         let mut header = self.header.get();
         let page_count = u32::try_from(self.page_count.get()).expect("the freelist checks this");
         header.change_counter = header.change_counter.wrapping_add(1);
@@ -400,6 +419,45 @@ impl State {
         } else {
             Err(Error::Locked)
         }
+    }
+
+    /// Returns true if another program can use the database without looking for a log.
+    ///
+    /// A log with data is enough for SQLite, whatever the header says.
+    fn needs_first_log(&self) -> Result<bool> {
+        let known = self.committed.as_ref();
+        let has_journal =
+            known.is_some_and(|mark| mark.header.journal_mode == JournalMode::Rollback);
+        Ok(has_journal && !has_data(self.disk.as_ref(), FileName::Log)?)
+    }
+
+    /// Gets the database for ourselves, or returns false if somebody is reading it.
+    ///
+    /// # Errors
+    ///
+    /// After an error, our snapshot is not valid any more.
+    fn lock_for_first_log(&mut self) -> Result<bool> {
+        // Windows cannot turn a shared lock into an exclusive one, so we give it back first.
+        self.file.unlock()?;
+        let is_alone = self.file.try_lock(Lock::Exclusive)?;
+        let is_locked = is_alone || self.file.try_lock(Lock::Shared)?;
+        if is_locked && self.is_file_unchanged()? {
+            return Ok(is_alone);
+        }
+        let message = "another program was faster, so the transaction is undone";
+        Err(Error::Invalid(message.to_owned()))
+    }
+
+    /// Returns true if the database file is still the one of our snapshot.
+    ///
+    /// SQLite counts its changes in the header, and a switch to the log is a change too. After a
+    /// crash, the journal shows that there was one.
+    fn is_file_unchanged(&mut self) -> Result<bool> {
+        let mut start = [0; header::LEN];
+        self.file.read_at(0, &mut start)?;
+        let header = DatabaseHeader::parse(&start)?;
+        let is_known = self.committed.is_some_and(|mark| mark.header == header);
+        Ok(is_known && !has_hot_journal(self.disk.as_ref())?)
     }
 
     fn append_to_log(&mut self, header: &DatabaseHeader, page_count: u32) -> Result<()> {

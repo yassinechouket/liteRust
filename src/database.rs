@@ -148,8 +148,12 @@ impl Database {
                 return Err(Error::Invalid(message));
             }
             Statement::Commit => {
-                let result = self.pager.commit();
-                return result.inspect_err(|_| self.pager.rollback()).map(|()| 0);
+                let result = self.pager.commit().map(|()| 0);
+                // If somebody is only in the way, the same COMMIT can work later.
+                if !matches!(result, Ok(_) | Err(Error::Locked)) {
+                    self.pager.rollback();
+                }
+                return result;
             }
             Statement::Rollback => self.pager.rollback(),
             _ if statement.is_query() => {

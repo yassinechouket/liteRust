@@ -534,7 +534,7 @@ fn a_running_query_keeps_its_snapshot() {
 
 #[test]
 fn a_transaction_sees_its_own_changes_and_no_others() {
-    let db = TempDb::create("isolation", "CREATE TABLE t(a)");
+    let db = TempDb::create("isolation", "PRAGMA journal_mode = WAL; CREATE TABLE t(a)");
     let mut first = Database::open(db.path()).unwrap();
     let mut second = Database::open(db.path()).unwrap();
     let count = |db: &Database| run(db, ALL_ROWS).unwrap().len();
@@ -747,6 +747,182 @@ fn a_known_log_does_not_hide_a_new_journal() {
 
     disk.write(FileName::Journal, Vec::new());
     assert_eq!(run(&ours, ALL_ROWS).unwrap().len(), 1);
+}
+
+/// The locks of SQLite exclude ours only on Windows.
+#[cfg(windows)]
+#[test]
+fn the_first_log_waits_until_sqlite_has_finished_reading() {
+    let db = TempDb::create(
+        "first_log",
+        "CREATE TABLE t(a); INSERT INTO t VALUES ('old'), ('old'), ('old')",
+    );
+    let conn = db.connect();
+    let mut ours = Database::open(db.path()).unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    assert_eq!(sqlite_run(&conn, ALL_ROWS).unwrap().len(), 3);
+
+    // This connection does not look for a log before its transaction ends.
+    let change = "UPDATE t SET a = 'ours' WHERE rowid = 1";
+    let error = ours.execute(change).unwrap_err();
+    assert!(matches!(error, Error::Locked), "{error}");
+    conn.execute_batch("UPDATE t SET a = 'theirs' WHERE rowid = 2; COMMIT")
+        .unwrap();
+    ours.execute(change).unwrap();
+    // Now the log is there, and SQLite uses it for its next transaction.
+    conn.execute_batch("UPDATE t SET a = 'last' WHERE rowid = 3")
+        .unwrap();
+    assert_eq!(
+        run(&ours, ALL_ROWS).unwrap(),
+        sqlite_run(&conn, ALL_ROWS).unwrap()
+    );
+    drop(ours);
+    let rows = sqlite_run(&conn, "SELECT a FROM t").unwrap();
+    let expected = ["ours", "theirs", "last"].map(|text| vec![Value::Text(text.to_owned())]);
+    assert_eq!(rows, expected);
+    drop(conn);
+    assert_healthy(&db);
+}
+
+/// The same with locks in memory, and with a transaction that tries its commit again.
+#[test]
+fn only_the_first_log_needs_the_database_for_itself() {
+    let sql = "CREATE TABLE t(a); INSERT INTO t VALUES (1)";
+    let disk = TestDisk::with_database(TempDb::create("first_log_memory", sql).read());
+    let before = disk.bytes();
+    let (mut writer, reader) = (open(&disk), open(&disk));
+    let mut rows = reader.query(ALL_ROWS).unwrap();
+    assert!(rows.next().unwrap().is_ok());
+
+    writer.execute("BEGIN; INSERT INTO t VALUES (2)").unwrap();
+    for _ in 0..2 {
+        let error = writer.execute("COMMIT").unwrap_err();
+        assert!(matches!(error, Error::Locked), "{error}");
+        assert_eq!(run(&writer, ALL_ROWS).unwrap().len(), 2, "still open");
+    }
+    assert_eq!((disk.log_bytes().len(), disk.bytes()), (0, before));
+    drop(rows);
+    let mut other = disk.open(FileName::Database).unwrap().unwrap();
+    let is_alone = other.try_lock(Lock::Exclusive).unwrap();
+    assert!(!is_alone, "the open transaction is still a reader");
+    writer.execute("COMMIT").unwrap();
+
+    // From now on, readers are not in the way, because all of them know the log.
+    let mut rows = reader.query(ALL_ROWS).unwrap();
+    assert!(rows.next().unwrap().is_ok());
+    writer.execute("INSERT INTO t VALUES (3)").unwrap();
+    drop(rows);
+    assert!(writer.checkpoint().unwrap());
+    let mut rows = reader.query(ALL_ROWS).unwrap();
+    assert!(rows.next().unwrap().is_ok());
+    writer.execute("INSERT INTO t VALUES (4)").unwrap();
+    drop(rows);
+    assert_eq!(run(&reader, ALL_ROWS).unwrap().len(), 4);
+}
+
+/// We give back the shared lock before we ask for the exclusive one. SQLite can be faster.
+#[test]
+fn a_change_between_two_locks_is_not_lost() {
+    let theirs = TempDb::create(
+        "between_locks",
+        "CREATE TABLE t(a); INSERT INTO t VALUES (1)",
+    );
+    let old = theirs.read();
+    let conn = theirs.connect();
+    conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+    let new = theirs.read();
+    let gaps = [
+        (FileName::Database, new.clone(), false),
+        (FileName::Database, new.clone(), true), // and a reader stays
+        (FileName::Journal, b"old pages".to_vec(), false),
+    ];
+    for (name, bytes, has_reader) in gaps {
+        for start in ["", "BEGIN; SELECT a FROM t; "] {
+            let disk = TestDisk::with_database(old.clone());
+            let mut ours = open(&disk);
+            let mut reader = disk.open(FileName::Database).unwrap().unwrap();
+            if has_reader {
+                assert!(reader.try_lock(Lock::Shared).unwrap());
+            }
+            disk.write_before_exclusive_lock(name, bytes.clone());
+            let end = if start.is_empty() { "" } else { "; COMMIT" };
+            let sql = format!("{start}INSERT INTO t VALUES (3){end}");
+            let error = ours.execute(&sql).unwrap_err();
+            assert!(error.to_string().contains("undone"), "{name:?}: {error}");
+            assert_eq!(disk.log_bytes().len(), 0);
+
+            // The transaction is over, because its state does not exist any more.
+            reader.unlock().unwrap();
+            if name == FileName::Journal {
+                assert_eq!(disk.bytes(), old);
+                assert!(run(&ours, ALL_ROWS).is_err());
+                continue;
+            }
+            assert_eq!(disk.bytes(), new);
+            assert_eq!(run(&ours, ALL_ROWS).unwrap().len(), 2);
+            ours.execute("INSERT INTO t VALUES (3)").unwrap();
+            assert_eq!(run(&open(&disk), ALL_ROWS).unwrap().len(), 3);
+        }
+    }
+
+    // The same without SQL. The old pages must not come back.
+    let disk = TestDisk::with_database(old);
+    let mut pager = Pager::new(Box::new(disk.clone())).unwrap();
+    pager.begin();
+    let page = pager.allocate_page().unwrap();
+    pager.change_page(page).unwrap().fill(5);
+    disk.write_before_exclusive_lock(FileName::Database, new.clone());
+    assert!(pager.commit().is_err());
+    assert!(!pager.in_transaction());
+    pager.commit().unwrap();
+    assert_eq!((disk.log_bytes().len(), disk.bytes()), (0, new));
+}
+
+/// A crash can leave a log that has only its header. The database still says "rollback journal",
+/// and SQLite does not change that when it uses the log.
+#[test]
+fn a_log_that_is_already_there_needs_no_other_lock() {
+    let theirs = TempDb::create("only_a_header", "CREATE TABLE t(a)");
+    let (header, _) = WalHeader::new(PageSize::DEFAULT, [1; 8]).to_bytes();
+    let unused = (theirs.read(), header.to_vec());
+    fs::write(theirs.wal_path(), header).unwrap();
+    let conn = theirs.connect();
+    conn.execute_batch("CREATE TABLE changes_page_1(a)")
+        .unwrap();
+    let used = (theirs.read(), fs::read(theirs.wal_path()).unwrap());
+    assert!(used.1.len() > HEADER_LEN);
+
+    for (database, log) in [unused, used] {
+        let disk = TestDisk::with_database(database);
+        disk.set_log(log);
+        let (mut writer, reader) = (open(&disk), open(&disk));
+        let mut early = disk.open(FileName::Database).unwrap().unwrap();
+        assert!(early.try_lock(Lock::Shared).unwrap());
+        writer.execute("INSERT INTO t VALUES (1)").unwrap();
+        let mut rows = reader.query(ALL_ROWS).unwrap();
+        assert!(rows.next().unwrap().is_ok());
+        writer.execute("INSERT INTO t VALUES (2)").unwrap();
+        drop(rows);
+        assert_eq!(run(&reader, ALL_ROWS).unwrap().len(), 2);
+    }
+}
+
+/// SQLite can open the empty file before we have written the first page.
+#[test]
+fn a_new_database_does_not_replace_the_one_of_somebody_else() {
+    let disk = TestDisk::default();
+    let mut other = disk.create(FileName::Database).unwrap();
+    assert!(other.try_lock(Lock::Shared).unwrap());
+    let result = Pager::create(Box::new(disk.clone()), PageSize::DEFAULT).map(drop);
+    assert!(matches!(result, Err(Error::Locked)), "{result:?}");
+    assert_eq!(disk.bytes().len(), 0);
+
+    other.unlock().unwrap();
+    let theirs = TempDb::create("somebody_else", "CREATE TABLE t(a)").read();
+    disk.write_before_exclusive_lock(FileName::Database, theirs.clone());
+    let result = Pager::create(Box::new(disk.clone()), PageSize::DEFAULT).map(drop);
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    assert!(disk.bytes() == theirs);
 }
 
 /// The first read after a commit of somebody else has an error, and the next one works.
