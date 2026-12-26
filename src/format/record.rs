@@ -158,7 +158,7 @@ const BAD_HEADER: Error = Error::Corrupt("record header is cut short");
 
 /// Finds the values of a record without decoding them.
 pub(crate) fn fields(record: &[u8]) -> Result<Fields<'_>> {
-    let (header_len, used) = varint::read(record).ok_or(BAD_HEADER)?;
+    let (header_len, used) = varint::read(record).ok_or_else(|| BAD_HEADER)?;
     let header_len = usize::try_from(header_len).map_err(|_| BAD_HEADER)?;
     if header_len > MAX_HEADER_LEN {
         return Err(Error::Corrupt(
@@ -166,7 +166,7 @@ pub(crate) fn fields(record: &[u8]) -> Result<Fields<'_>> {
         ));
     }
     Ok(Fields {
-        types: record.get(used..header_len).ok_or(BAD_HEADER)?,
+        types: record.get(used..header_len).ok_or_else(|| BAD_HEADER)?,
         start: header_len,
         record_len: record.len(),
     })
@@ -229,14 +229,14 @@ impl Fields<'_> {
             }
             return Ok(None);
         }
-        let (code, used) = varint::read(self.types).ok_or(BAD_HEADER)?;
+        let (code, used) = varint::read(self.types).ok_or_else(|| BAD_HEADER)?;
         let serial_type = SerialType::from_code(code)?;
         let start = self.start;
         self.types = &self.types[used..];
         self.start = start
             .checked_add(serial_type.content_len())
             .filter(|&end| end <= self.record_len)
-            .ok_or(Error::Corrupt("record body is cut short"))?;
+            .ok_or_else(|| Error::Corrupt("record body is cut short"))?;
         Ok(Some(Field { serial_type, start }))
     }
 }

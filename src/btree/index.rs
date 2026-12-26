@@ -176,7 +176,7 @@ impl IndexPosition {
         while let Some(page) = next {
             // A damaged file can send us to the same page again, and the scan would not end.
             let left = self.pages_left.checked_sub(1);
-            self.pages_left = left.ok_or(Error::Corrupt("an index uses a page twice"))?;
+            self.pages_left = left.ok_or_else(|| Error::Corrupt("an index uses a page twice"))?;
             let level = descend(&mut self.path, pager, page, TreeKind::Index)?;
             level.position = choose(&level.node)?;
             next = level.node.child(level.position)?;

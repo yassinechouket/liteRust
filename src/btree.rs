@@ -382,7 +382,7 @@ impl Node {
         };
         self.cell_bytes(index)?
             .get(..size)
-            .ok_or(Error::Corrupt("a cell ends after the end of the page"))
+            .ok_or_else(|| Error::Corrupt("a cell ends after the end of the page"))
     }
 
     /// Returns the bytes from the start of a cell to the end of the page.
@@ -394,7 +394,7 @@ impl Node {
         }
         self.bytes
             .get(offset.into()..)
-            .ok_or(Error::Corrupt("a cell starts after the end of the page"))
+            .ok_or_else(|| Error::Corrupt("a cell starts after the end of the page"))
     }
 }
 
@@ -420,7 +420,8 @@ pub(crate) fn read_record<'page>(
     let mut record = payload.local.to_vec();
     let mut next = payload.first_overflow_page;
     while record.len() < payload.record_len {
-        let number = next.ok_or(Error::Corrupt("a chain of overflow pages ends too early"))?;
+        let number =
+            next.ok_or_else(|| Error::Corrupt("a chain of overflow pages ends too early"))?;
         let page = pager.read_page(number)?;
         let (link, content) = page
             .split_first_chunk()

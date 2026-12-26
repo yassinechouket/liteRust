@@ -109,7 +109,7 @@ impl PageHeader {
         const TOO_SHORT: Error = Error::Corrupt("page is too short for its header");
 
         let start = header_start(number);
-        let bytes = page.get(start..).ok_or(TOO_SHORT)?;
+        let bytes = page.get(start..).ok_or_else(|| TOO_SHORT)?;
 
         let &[
             kind,
@@ -120,12 +120,12 @@ impl PageHeader {
             content_hi,
             content_lo,
             fragmented_bytes,
-        ] = bytes.first_chunk().ok_or(TOO_SHORT)?;
+        ] = bytes.first_chunk().ok_or_else(|| TOO_SHORT)?;
         let right_child = || {
             let number = bytes
                 .get(8..12)
                 .and_then(<[u8]>::first_chunk)
-                .ok_or(TOO_SHORT)?;
+                .ok_or_else(|| TOO_SHORT)?;
             PageNo::new(u32::from_be_bytes(*number))
                 .ok_or(Error::Corrupt("interior page has no right child"))
         };

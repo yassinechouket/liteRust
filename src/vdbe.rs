@@ -325,7 +325,7 @@ impl Cursor {
             } => (position.payload()?, record),
             Self::List { .. } => panic!("this instruction needs a tree"),
         };
-        Ok((payload.ok_or(NO_ROW)?, record))
+        Ok((payload.ok_or_else(|| NO_ROW)?, record))
     }
 
     /// Returns one value of the current row or entry, or `None` if it has fewer values.
@@ -340,7 +340,7 @@ impl Cursor {
     /// Returns the rowid of the current row, or the one at the end of an index entry.
     fn rowid(&mut self, pager: &Pager) -> Result<i64> {
         if let Self::Table { position, .. } = self {
-            return position.rowid().ok_or(NO_ROW);
+            return position.rowid().ok_or_else(|| NO_ROW);
         }
         let (payload, record) = self.record()?;
         record.rowid(pager, &payload)
@@ -354,7 +354,7 @@ impl Cursor {
                 order,
                 record,
             } => {
-                let payload = position.payload()?.ok_or(NO_ROW)?;
+                let payload = position.payload()?.ok_or_else(|| NO_ROW)?;
                 order.compare(record.values(pager, &payload)?, key)
             }
             _ => panic!("this instruction needs an index"),
