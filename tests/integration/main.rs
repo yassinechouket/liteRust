@@ -5,6 +5,7 @@ mod change;
 mod cli;
 mod database;
 mod header;
+mod index;
 mod page;
 mod pager;
 mod query;

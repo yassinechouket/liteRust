@@ -1,16 +1,18 @@
 //! The instructions of the machine.
 
+use std::rc::Rc;
+
 use super::function::Function;
 use super::operator::{Arithmetic, Comparison};
 use super::pattern::PatternKind;
 use crate::Value;
 use crate::format::page::PageNo;
-use crate::value::{Affinity, Collation, StrictType};
+use crate::value::{Affinity, Collation, KeyOrder, StrictType};
 
 /// The number of a register. A register holds one value.
 pub type Reg = usize;
 
-/// The number of a cursor. A cursor stands on one row of a table or of a list.
+/// The number of a cursor. A cursor stands on a row of a table or a list, or on an index entry.
 pub type CursorId = usize;
 
 /// The place of an instruction in the program.
@@ -28,6 +30,12 @@ pub enum Insn {
     OpenRead { cursor: CursorId, root: PageNo },
     /// The same for a table that the program changes. It is an error if the file cannot change.
     OpenWrite { cursor: CursorId, root: PageNo },
+    /// Opens a cursor for an index. It reads and writes, but only after `OpenWrite` for the table.
+    OpenIndex {
+        cursor: CursorId,
+        root: PageNo,
+        order: Rc<KeyOrder>,
+    },
     /// Opens a cursor for an empty list of rows in memory.
     OpenList { cursor: CursorId },
     /// Adds the values of `count` registers to the end of a list.
@@ -36,7 +44,9 @@ pub enum Insn {
         start: Reg,
         count: usize,
     },
-    /// Moves to the first row, or jumps if the table has no rows.
+    /// Sorts a list of rowids.
+    SortRowids { cursor: CursorId },
+    /// Moves to the first row or entry, or jumps if there is none.
     Rewind { cursor: CursorId, if_empty: Address },
     /// Moves to the next row and jumps, or goes on if there are no more rows.
     Next { cursor: CursorId, if_more: Address },
@@ -46,7 +56,36 @@ pub enum Insn {
         rowid: Reg,
         if_missing: Address,
     },
-    /// Reads a column of the current row.
+    /// Moves to the first row whose rowid is not smaller than a value of any type.
+    ///
+    /// `after` also skips an equal rowid. Jumps if there is no such row.
+    SeekFrom {
+        cursor: CursorId,
+        rowid: Reg,
+        after: bool,
+        if_none: Address,
+    },
+    /// Moves to the first entry of an index that is not before the key.
+    ///
+    /// `after` also skips the entries that are equal to the key. Jumps if there is no such entry.
+    SeekIndex {
+        cursor: CursorId,
+        key: Vec<Reg>,
+        after: bool,
+        if_none: Address,
+    },
+    /// Jumps if the current entry of an index is after the key.
+    ///
+    /// `or_equal` also jumps if it is equal to the key.
+    JumpIfPast {
+        cursor: CursorId,
+        key: Vec<Reg>,
+        or_equal: bool,
+        target: Address,
+    },
+    /// Moves a table cursor to the row that the current entry of an index belongs to.
+    FollowIndex { index: CursorId, table: CursorId },
+    /// Reads a column of the current row, or a value of the current index entry.
     Column {
         cursor: CursorId,
         column: usize,
@@ -111,6 +150,8 @@ pub enum Insn {
         or_null: bool,
         target: Address,
     },
+    /// Jumps if the value is NULL.
+    JumpIfNull { reg: Reg, target: Address },
     /// Jumps if the value is not NULL.
     JumpIfNotNull { reg: Reg, target: Address },
     /// Jumps if the comparison is true. If it is NULL, `or_null` decides.
@@ -153,6 +194,8 @@ pub enum Insn {
         rowid: Reg,
         start: Reg,
         count: usize,
+        /// False if the row is not one that the user has asked for.
+        is_counted: bool,
     },
     /// Deletes the row with this rowid, if there is one.
     Delete {
@@ -161,8 +204,33 @@ pub enum Insn {
         /// False if the row only moves to another rowid, so nobody counts it twice.
         is_counted: bool,
     },
-    /// Creates an empty tree for a table, and stores the number of its root page.
-    CreateTree { dest: Reg },
+    /// Jumps if no entry of an index has this key, or if one of its values is NULL.
+    ///
+    /// If it does not jump, the cursor is on the entry with the same key.
+    JumpIfUnique {
+        cursor: CursorId,
+        key: Vec<Reg>,
+        target: Address,
+    },
+    /// Adds an entry to an index. The last register has the rowid.
+    IndexInsert { cursor: CursorId, entry: Vec<Reg> },
+    /// Deletes an entry from an index. It is an error if there is no such entry.
+    IndexDelete { cursor: CursorId, entry: Vec<Reg> },
+    /// Creates an empty tree, opens a cursor for it, and stores the number of its root page.
+    CreateTree {
+        cursor: CursorId,
+        /// The order of an index, or `None` for a table.
+        order: Option<Rc<KeyOrder>>,
+        dest: Reg,
+    },
+    /// Frees all pages of an index.
+    DropTree { root: PageNo },
+    /// Counts the rows of a table or an index, as a text for the table `sqlite_stat1`.
+    ///
+    /// The text is `rows a b ...`. Here, `a` is the average number of entries that have the same
+    /// first value, `b` counts those with the same first two values, and so on. The result is
+    /// NULL if there are no rows.
+    Statistics { cursor: CursorId, dest: Reg },
     /// Notes that the list of tables has changed.
     ChangeSchema,
     /// Ends the program with an error, because a row breaks a rule.
@@ -201,9 +269,18 @@ impl Insn {
             }
             | Self::Goto { target }
             | Self::JumpIf { target, .. }
+            | Self::JumpIfNull { target, .. }
             | Self::JumpIfNotNull { target, .. }
+            | Self::JumpIfPast { target, .. }
+            | Self::JumpIfUnique { target, .. }
             | Self::SeekRowid {
                 if_missing: target, ..
+            }
+            | Self::SeekFrom {
+                if_none: target, ..
+            }
+            | Self::SeekIndex {
+                if_none: target, ..
             }
             | Self::JumpIfCompare { target, .. }
             | Self::SkipRow { target, .. } => Some(target),
@@ -227,6 +304,10 @@ impl Insn {
                 "OpenWrite",
                 format!("cursor {cursor} = table at page {}", root.get()),
             ),
+            Self::OpenIndex { cursor, root, .. } => (
+                "OpenIndex",
+                format!("cursor {cursor} = index at page {}", root.get()),
+            ),
             Self::OpenList { cursor } => ("OpenList", format!("cursor {cursor} = empty list")),
             Self::Append {
                 cursor,
@@ -236,6 +317,7 @@ impl Insn {
                 "Append",
                 format!("cursor {cursor} += {}", registers(*start, *count)),
             ),
+            Self::SortRowids { cursor } => ("SortRowids", format!("cursor {cursor}")),
             Self::Rewind { cursor, if_empty } => (
                 "Rewind",
                 format!("cursor {cursor} to the first row, if empty goto {if_empty}"),
@@ -251,6 +333,48 @@ impl Insn {
             } => (
                 "SeekRowid",
                 format!("cursor {cursor} to rowid r{rowid}, if missing goto {if_missing}"),
+            ),
+            Self::SeekFrom {
+                cursor,
+                rowid,
+                after,
+                if_none,
+            } => (
+                "SeekFrom",
+                format!(
+                    "cursor {cursor} to rowid {} r{rowid}, if none goto {if_none}",
+                    if *after { ">" } else { ">=" }
+                ),
+            ),
+            Self::SeekIndex {
+                cursor,
+                key,
+                after,
+                if_none,
+            } => (
+                "SeekIndex",
+                format!(
+                    "cursor {cursor} {} {}, if none goto {if_none}",
+                    if *after { "after" } else { "to" },
+                    key_text(key)
+                ),
+            ),
+            Self::JumpIfPast {
+                cursor,
+                key,
+                or_equal,
+                target,
+            } => (
+                "JumpIfPast",
+                format!(
+                    "if cursor {cursor} is {} {} goto {target}",
+                    if *or_equal { "at or after" } else { "after" },
+                    key_text(key)
+                ),
+            ),
+            Self::FollowIndex { index, table } => (
+                "FollowIndex",
+                format!("cursor {table} to the row of cursor {index}"),
             ),
             Self::Column {
                 cursor,
@@ -315,6 +439,9 @@ impl Insn {
                 "JumpIf",
                 format!("if r{reg} is {truth}{} goto {target}", or_null(null)),
             ),
+            Self::JumpIfNull { reg, target } => {
+                ("JumpIfNull", format!("if r{reg} is null goto {target}"))
+            }
             Self::JumpIfNotNull { reg, target } => (
                 "JumpIfNotNull",
                 format!("if r{reg} is not null goto {target}"),
@@ -363,6 +490,7 @@ impl Insn {
                 rowid,
                 start,
                 count,
+                ..
             } => (
                 "Insert",
                 format!(
@@ -373,12 +501,40 @@ impl Insn {
             Self::Delete { cursor, rowid, .. } => {
                 ("Delete", format!("cursor {cursor} rowid r{rowid}"))
             }
-            Self::CreateTree { dest } => ("CreateTree", format!("r{dest} = page of a new tree")),
+            Self::JumpIfUnique {
+                cursor,
+                key,
+                target,
+            } => (
+                "JumpIfUnique",
+                format!("if cursor {cursor} has no {} goto {target}", key_text(key)),
+            ),
+            Self::IndexInsert { cursor, entry } => (
+                "IndexInsert",
+                format!("cursor {cursor} += {}", key_text(entry)),
+            ),
+            Self::IndexDelete { cursor, entry } => (
+                "IndexDelete",
+                format!("cursor {cursor} -= {}", key_text(entry)),
+            ),
+            Self::CreateTree { cursor, dest, .. } => (
+                "CreateTree",
+                format!("cursor {cursor} = new tree, r{dest} = its page"),
+            ),
+            Self::DropTree { root } => ("DropTree", format!("index at page {}", root.get())),
+            Self::Statistics { cursor, dest } => {
+                ("Statistics", format!("r{dest} = counts of cursor {cursor}"))
+            }
             Self::ChangeSchema => ("ChangeSchema", String::new()),
             Self::Fail { message, .. } => ("Fail", message.clone()),
             Self::Halt => ("Halt", String::new()),
         }
     }
+}
+
+fn key_text(key: &[Reg]) -> String {
+    let registers: Vec<String> = key.iter().map(|reg| format!("r{reg}")).collect();
+    format!("({})", registers.join(", "))
 }
 
 fn registers(start: Reg, count: usize) -> String {

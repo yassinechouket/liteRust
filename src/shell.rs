@@ -4,18 +4,20 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use literust::schema::ObjectKind;
-use literust::sql::ast::Statement;
+use literust::sql::ast::{ExplainMode, Statement};
 use literust::{Database, Rows, Value, sql};
 
 use crate::{CliResult, with_marked_line};
 
 const HELP: &str = "\
-Write SQL and end it with a semicolon. EXPLAIN shows its program.
+Write SQL and end it with a semicolon. EXPLAIN shows its program, and EXPLAIN QUERY PLAN shows
+how it finds the rows.
   .checkpoint       Move the changes from the -wal file into the database
   .headers on|off   Show the names of the columns
   .help             Show this text
   .quit             Leave the shell
   .schema           Show the CREATE statements
+  .stats on|off     Show how many pages each statement reads
   .tables           List the tables
 ";
 
@@ -35,6 +37,7 @@ pub fn run(path: &Path, mut lines: impl BufRead, out: &mut impl Write, input: In
         db: None,
         out,
         show_headers: false,
+        show_stats: false,
         failed: 0,
     };
     if input == Input::Terminal {
@@ -113,6 +116,7 @@ struct Shell<'a, W> {
     db: Option<Database>,
     out: &'a mut W,
     show_headers: bool,
+    show_stats: bool,
     /// How many statements had an error.
     failed: usize,
 }
@@ -137,15 +141,27 @@ impl<W: Write> Shell<'_, W> {
         let statements = sql::parse(text).map_err(|error| with_marked_line(text, error))?;
         for statement in &statements {
             let db = open(&mut self.db, self.path)?;
-            if !statement.is_query() {
-                db.change(statement)?;
-                continue;
+            let before = db.cache_stats();
+            match statement {
+                Statement::Explain { mode, .. } => {
+                    let rows = db.run(statement)?;
+                    match mode {
+                        ExplainMode::Bytecode => write_program(self.out, rows)?,
+                        ExplainMode::QueryPlan => write_plan(self.out, rows)?,
+                    }
+                }
+                _ if statement.is_query() => {
+                    write_rows(self.out, db.run(statement)?, self.show_headers)?;
+                }
+                _ => {
+                    db.change(statement)?;
+                }
             }
-            let rows = db.run(statement)?;
-            if matches!(statement, Statement::Explain { .. }) {
-                write_program(self.out, rows)?;
-            } else {
-                write_rows(self.out, rows, self.show_headers)?;
+            if self.show_stats {
+                let after = db.cache_stats();
+                let misses = after.misses - before.misses;
+                let all = after.hits - before.hits + misses;
+                writeln!(self.out, "pages: {all} used, {misses} read from the files")?;
             }
         }
         Ok(())
@@ -156,6 +172,8 @@ impl<W: Write> Shell<'_, W> {
         match words.as_slice() {
             [".headers", "on"] => self.show_headers = true,
             [".headers", "off"] => self.show_headers = false,
+            [".stats", "on"] => self.show_stats = true,
+            [".stats", "off"] => self.show_stats = false,
             [".help"] => write!(self.out, "{HELP}")?,
             [".checkpoint"] => {
                 if !open(&mut self.db, self.path)?.checkpoint()? {
@@ -210,6 +228,23 @@ fn write_program(out: &mut impl Write, rows: Rows<'_>) -> CliResult {
             let line = format!("{address:<4}  {opcode:<13}  {}", text_of(operands)?);
             writeln!(out, "{}", line.trim_end())?;
         }
+    }
+    Ok(())
+}
+
+/// Shows a plan as a tree, like the shell of SQLite.
+///
+/// Every step is on the same level today, because there is only one table.
+fn write_plan(out: &mut impl Write, rows: Rows<'_>) -> CliResult {
+    let steps = rows
+        .map(|row| row?.last().map_or(Ok(String::new()), text_of))
+        .collect::<literust::Result<Vec<_>>>()?;
+    if let Some((last, others)) = steps.split_last() {
+        writeln!(out, "QUERY PLAN")?;
+        for step in others {
+            writeln!(out, "|--{step}")?;
+        }
+        writeln!(out, "`--{last}")?;
     }
     Ok(())
 }

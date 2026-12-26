@@ -9,6 +9,57 @@ pub const SCHEMA_TABLE: &str = "sqlite_schema";
 /// The older name of the same table, which SQLite still accepts.
 pub(crate) const OLD_SCHEMA_TABLE: &str = "sqlite_master";
 
+/// The table where `ANALYZE` stores what it has counted.
+pub(crate) const STATISTICS_TABLE: &str = "sqlite_stat1";
+/// Examples of the values, which some builds of SQLite store. liteRust only deletes them.
+pub(crate) const SAMPLES_TABLE: &str = "sqlite_stat4";
+
+/// Everything that the compiler needs to know about a database.
+#[derive(Debug)]
+pub(crate) struct Schema {
+    /// The rows of `sqlite_schema`, from the oldest to the newest.
+    pub(crate) objects: Vec<SchemaObject>,
+    pub(crate) statistics: Vec<Statistics>,
+    /// False if the file is so old that `DESC` in an index has no meaning.
+    pub(crate) has_descending: bool,
+}
+
+/// One row of `sqlite_stat1`.
+#[derive(Debug)]
+pub(crate) struct Statistics {
+    pub(crate) table: String,
+    /// The index that was counted, or `None` for a table without an index.
+    pub(crate) index: Option<String>,
+    /// The number of rows. Then, for each number of columns, how many entries have the same
+    /// values there on average.
+    pub(crate) counts: Vec<f64>,
+}
+
+impl Statistics {
+    /// Converts a row of `sqlite_stat1`, or returns `None` if it makes no sense.
+    ///
+    /// Anybody can change this table. SQLite also ignores what it cannot read.
+    pub(crate) fn from_row(row: Vec<Value>) -> Option<Self> {
+        let row: [Value; 3] = row.try_into().ok()?;
+        let [Value::Text(table), index, Value::Text(counts)] = row else {
+            return None;
+        };
+        let index = match index {
+            Value::Text(index) => Some(index),
+            _ => None,
+        };
+        // Words such as `unordered` can follow the numbers.
+        let counts = counts
+            .split(' ')
+            .map_while(|count| count.parse::<u32>().ok());
+        Some(Self {
+            table,
+            index,
+            counts: counts.map(f64::from).collect(),
+        })
+    }
+}
+
 /// What a schema entry describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {

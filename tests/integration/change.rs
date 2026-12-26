@@ -11,7 +11,7 @@ use crate::support::{Rng, TempDb, TestDisk, assert_healthy, our_rows, random_exp
 /// The same database in both engines. Ours is in memory, and SQLite has a file.
 pub struct Pair {
     pub ours: Database,
-    file: TestDisk,
+    pub file: TestDisk,
     pub conn: Connection,
     theirs: TempDb,
 }
@@ -37,7 +37,7 @@ impl Pair {
     }
 
     /// Gives our engine a copy of the file from SQLite.
-    fn reload(&mut self) {
+    pub fn reload(&mut self) {
         self.file = TestDisk::with_database(self.theirs.read());
         self.ours = open(&self.file);
     }
@@ -90,7 +90,9 @@ impl Pair {
             let expected = sqlite_rows(&conn, &sql, []);
             assert_eq!(sqlite_rows(&our_conn, &sql, []), expected);
         }
-        let definitions = "SELECT rowid, type, name, tbl_name, sql FROM sqlite_schema";
+        // This build of SQLite has a second table for `ANALYZE`, which moves the later rowids.
+        let definitions = "SELECT row_number() OVER (ORDER BY rowid), type, name, tbl_name, sql
+            FROM sqlite_schema WHERE name <> 'sqlite_stat4'";
         assert_eq!(
             sqlite_rows(&our_conn, definitions, []),
             sqlite_rows(&conn, definitions, [])
@@ -468,12 +470,6 @@ fn unusual_types_mean_the_same_as_in_sqlite() {
     let mut tables = Vec::new();
     for (i, type_name) in types.iter().enumerate() {
         for key in ["", " PRIMARY KEY"] {
-            // Only the exact type INTEGER needs no index.
-            if !key.is_empty()
-                && !["INTEGER GENERATED ALWAYS", "[INTEGER]", "\"INTEGER\""].contains(type_name)
-            {
-                continue;
-            }
             let table = format!("t{i}{}", key.len());
             pair.run(&format!("CREATE TABLE {table}(x {type_name}{key}, y)"))
                 .unwrap();
@@ -488,9 +484,6 @@ fn unusual_types_mean_the_same_as_in_sqlite() {
             pair.run(&sql).unwrap();
         }
     }
-    let sql = "CREATE TABLE key(x [INTEGER] TEXT PRIMARY KEY)";
-    let error = pair.ours.execute(sql).unwrap_err().to_string();
-    assert!(error.contains("PRIMARY KEY"), "{error}");
     pair.run("CREATE TABLE s(x INT GENERATED ALWAYS, y \"TEXT\") STRICT")
         .unwrap();
     pair.run("INSERT INTO s VALUES ('5', 6)").unwrap();
@@ -556,7 +549,8 @@ fn an_error_undoes_only_its_own_statement() {
 fn unsupported_changes_say_what_is_missing() {
     let db = TempDb::create(
         "change_unsupported",
-        "CREATE TABLE t(a); CREATE TABLE i(a); CREATE INDEX x ON i(a); CREATE TABLE u(a UNIQUE);
+        "CREATE TABLE t(a); CREATE TABLE i(a); CREATE INDEX x ON i(a + 1);
+        CREATE TABLE p(a); CREATE INDEX y ON p(a) WHERE a > 1;
         CREATE TABLE g(a); CREATE TRIGGER h AFTER INSERT ON g BEGIN SELECT 1; END;
         CREATE TABLE w(a PRIMARY KEY) WITHOUT ROWID; CREATE VIEW v AS SELECT 1 AS a;
         CREATE TABLE n(a INTEGER PRIMARY KEY AUTOINCREMENT);",
@@ -564,8 +558,8 @@ fn unsupported_changes_say_what_is_missing() {
     let before = db.read();
     let mut ours = Database::open(db.path()).unwrap();
     for (sql, what) in [
-        ("INSERT INTO I VALUES (1)", "index"),
-        ("UPDATE u SET a = 1", "index"),
+        ("INSERT INTO I VALUES (1)", "indexes on expressions"),
+        ("UPDATE p SET a = 1", "indexes with WHERE"),
         ("DELETE FROM g", "trigger"),
         ("DELETE FROM w", "WITHOUT ROWID"),
         ("INSERT INTO n VALUES (1)", "AUTOINCREMENT"),
@@ -577,17 +571,11 @@ fn unsupported_changes_say_what_is_missing() {
             "CREATE TABLE c(a INTEGER, PRIMARY KEY (a AUTOINCREMENT))",
             "AUTOINCREMENT",
         ),
-        ("CREATE TABLE c(a UNIQUE)", "UNIQUE"),
-        ("CREATE TABLE c(a, UNIQUE (a))", "UNIQUE"),
-        ("CREATE TABLE c(a INT PRIMARY KEY)", "PRIMARY KEY"),
-        ("CREATE TABLE c(a INTEGER PRIMARY KEY DESC)", "PRIMARY KEY"),
-        ("CREATE TABLE c(a, b, PRIMARY KEY (a, b))", "PRIMARY KEY"),
         (
             "CREATE TABLE c(a PRIMARY KEY) WITHOUT ROWID",
             "WITHOUT ROWID",
         ),
-        ("CREATE INDEX c ON t(a)", "indexes"),
-        ("DROP INDEX x", "indexes"),
+        ("ANALYZE t", "ANALYZE"),
         ("DROP TABLE t", "DROP TABLE"),
         ("EXPLAIN BEGIN", "EXPLAIN for a transaction"),
     ] {
@@ -600,7 +588,7 @@ fn unsupported_changes_say_what_is_missing() {
     // `query` cannot change anything, but it can show the program.
     let error = ours.query("DELETE FROM t").unwrap_err();
     assert!(error.to_string().contains("execute"), "{error}");
-    assert_eq!(run(&ours, "EXPLAIN DELETE FROM t").unwrap().len(), 11);
+    assert_eq!(run(&ours, "EXPLAIN DELETE FROM t").unwrap().len(), 12);
     assert_eq!(ours.execute("EXPLAIN DELETE FROM t; SELECT 1").unwrap(), 0);
     assert!(db.read() == before);
 }

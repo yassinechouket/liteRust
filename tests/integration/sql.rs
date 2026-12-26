@@ -21,7 +21,7 @@ const KEYWORDS: &str = "ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS A
     VIRTUAL WHEN WHERE WINDOW WITH WITHOUT";
 
 /// Statements that together use every part of the grammar, and how liteRust prints them.
-const STATEMENTS: [(&str, &str); 24] = [
+const STATEMENTS: [(&str, &str); 25] = [
     (
         "SELECT DISTINCT a , t . b AS x , t . * , * FROM t AS t , u v JOIN u ON t . a = u . a WHERE a > 1",
         "SELECT DISTINCT a, t.b AS x, t.*, * FROM t AS t JOIN u AS v JOIN u ON (t.a = u.a) WHERE (a > 1)",
@@ -96,6 +96,7 @@ const STATEMENTS: [(&str, &str); 24] = [
     ),
     ("DROP TABLE IF EXISTS t", "DROP TABLE IF EXISTS t"),
     ("DROP INDEX IF EXISTS i", "DROP INDEX IF EXISTS i"),
+    ("ANALYZE", "ANALYZE"),
     ("BEGIN IMMEDIATE TRANSACTION", "BEGIN IMMEDIATE"),
     ("COMMIT TRANSACTION", "COMMIT"),
     ("ROLLBACK", "ROLLBACK"),
@@ -105,7 +106,7 @@ const STATEMENTS: [(&str, &str); 24] = [
     ),
 ];
 
-/// Parses statements, and removes the only text that is in the tree.
+/// Parses statements, and removes the texts that are in the tree.
 fn tree(sql: &str) -> Vec<Statement> {
     let mut statements = parse(sql).unwrap();
     for statement in &mut statements {
@@ -113,8 +114,10 @@ fn tree(sql: &str) -> Vec<Statement> {
             Statement::Explain { statement, .. } => statement,
             statement => statement,
         };
-        if let Statement::CreateTable(table) = statement {
-            table.text.clear();
+        match statement {
+            Statement::CreateTable(table) => table.text.clear(),
+            Statement::CreateIndex(index) => index.text.clear(),
+            _ => {}
         }
     }
     statements
@@ -232,6 +235,13 @@ fn our_verdict(sql: &str) -> Verdict {
 fn assert_same_verdict(db: &Connection, sql: &str) -> bool {
     let (ours, sqlite) = (our_verdict(sql), sqlite_verdict(db, sql));
     if ours == Verdict::Unknown || sqlite == Verdict::Unknown {
+        return false;
+    }
+    // SQLite looks up the names of the first row before it counts the values of the second one.
+    if let Err(Error::Syntax { message, .. }) = parse(sql)
+        && message.contains("same number of values")
+        && sqlite == Verdict::Valid
+    {
         return false;
     }
     assert_eq!(ours, sqlite, "{sql}\n{:?}", parse(sql));

@@ -2,13 +2,15 @@
 
 use std::path::Path;
 
-use crate::btree::TableCursor;
+use crate::btree::{IndexCursor, TableCursor};
 use crate::compile::compile;
-use crate::format::header::TextEncoding;
+use crate::format::header::{MAX_SCHEMA_FORMAT, TextEncoding};
 use crate::format::page::{PageHeader, PageNo};
 use crate::format::record;
-use crate::pager::Pager;
-use crate::schema::{OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, SchemaObject};
+use crate::pager::{CacheStats, Pager};
+use crate::schema::{
+    OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, STATISTICS_TABLE, Schema, SchemaObject, Statistics,
+};
 use crate::sql;
 use crate::sql::ast::{Statement, TransactionMode};
 use crate::vdbe::{self, Rows};
@@ -95,7 +97,7 @@ impl Database {
         }
         // The program is only right for the schema of the same state.
         let snapshot = self.pager.snapshot()?;
-        let program = compile(statement, &self.schema()?)?;
+        let program = compile(statement, &self.full_schema()?)?;
         Ok(Rows::new(snapshot, program))
     }
 
@@ -174,7 +176,7 @@ impl Database {
     }
 
     fn change_rows(&mut self, statement: &Statement) -> Result<u64> {
-        let prepare = |db: &Self| compile(statement, &db.schema()?);
+        let prepare = |db: &Self| compile(statement, &db.full_schema()?);
         let had_snapshot = self.pager.has_snapshot();
         let result = prepare(self);
         if !had_snapshot {
@@ -216,6 +218,50 @@ impl Database {
             cursor.advance()?;
         }
         Ok(objects)
+    }
+
+    /// Reads the schema, and what `ANALYZE` has counted.
+    fn full_schema(&self) -> Result<Schema> {
+        let _snapshot = self.pager.snapshot()?;
+        let objects = self.schema()?;
+        let mut statistics = Vec::new();
+        let is_statistics = |object: &&SchemaObject| {
+            object.kind == ObjectKind::Table && object.name.eq_ignore_ascii_case(STATISTICS_TABLE)
+        };
+        if let Some(object) = objects.iter().find(is_statistics) {
+            let mut cursor = self.rows(object)?;
+            cursor.first()?;
+            while let Some(record) = cursor.record()? {
+                statistics.extend(Statistics::from_row(record::decode(&record)?));
+                cursor.advance()?;
+            }
+        }
+        Ok(Schema {
+            objects,
+            statistics,
+            has_descending: self.pager.header().schema_format >= MAX_SCHEMA_FORMAT,
+        })
+    }
+
+    /// Finds an index by its name and returns a cursor over its entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the database has no index with this name.
+    pub fn index(&self, name: &str) -> Result<IndexCursor<'_>> {
+        let snapshot = self.pager.snapshot()?;
+        let is_index = |object: &SchemaObject| {
+            object.kind == ObjectKind::Index && object.name.eq_ignore_ascii_case(name)
+        };
+        let object = self.schema()?.into_iter().find(is_index);
+        let object = object.ok_or_else(|| Error::Invalid(format!("no such index: {name}")))?;
+        let root = object.root.ok_or(Error::Corrupt("an index has no tree"))?;
+        Ok(IndexCursor::new(snapshot, root))
+    }
+
+    /// Returns how many pages this connection has read since it was opened.
+    pub fn cache_stats(&self) -> CacheStats {
+        self.pager.cache_stats()
     }
 
     /// Finds a table by its name and returns a cursor over its rows.

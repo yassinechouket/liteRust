@@ -44,6 +44,43 @@ impl Collation {
     }
 }
 
+/// How one column of an index is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyColumn {
+    /// The rule for texts.
+    pub collation: Collation,
+    /// `DESC`: the largest value comes first.
+    pub descending: bool,
+}
+
+/// The order of the entries of an index.
+///
+/// An entry has one more value than there are columns, which is the rowid. It is an integer, and
+/// always ascending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOrder {
+    pub columns: Vec<KeyColumn>,
+}
+
+impl KeyOrder {
+    /// Compares an entry with a key. The first different value decides.
+    ///
+    /// If the key has fewer values, only the start of the entry counts.
+    pub(crate) fn compare(&self, entry: &[Value], key: &[Value]) -> Ordering {
+        for (i, (value, other)) in entry.iter().zip(key).enumerate() {
+            let column = self.columns.get(i);
+            let collation = column.map_or(Collation::Binary, |column| column.collation);
+            let order = value.compare(other, collation);
+            if order.is_ne() {
+                let descending = column.is_some_and(|column| column.descending);
+                return if descending { order.reverse() } else { order };
+            }
+        }
+        // A damaged entry can be too short.
+        entry.len().min(key.len()).cmp(&key.len())
+    }
+}
+
 impl Value {
     /// Compares two values of any type. This order is also the order of `ORDER BY`.
     ///

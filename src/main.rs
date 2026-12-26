@@ -11,14 +11,14 @@ use std::io::{self, BufWriter, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use literust::btree::TableCursor;
+use literust::btree::{IndexCursor, TableCursor};
 use literust::format::header::{AutoVacuum, JournalMode, PageSize, TextEncoding};
 use literust::format::page::{PageHeader, PageKind, PageNo};
 use literust::format::record;
 use literust::format::wal::{HEADER_LEN, WalHeader};
 use literust::pager::Pager;
 use literust::schema::{ObjectKind, SCHEMA_TABLE};
-use literust::{Database, Error, sql};
+use literust::{Database, Error, Value, sql};
 
 use shell::Input;
 
@@ -26,8 +26,8 @@ const USAGE: &str = "\
 Usage:
   literust <file.db>                       Run SQL statements, one after the other
   literust info <file.db>                  Show the database header and the header of page 1
-  literust tables <file.db>                List the tables with the size of their trees
-  literust dump <file.db> <table>          Print the stored values of every row
+  literust tables <file.db>                List the tables and indexes with the size of their trees
+  literust dump <file.db> <name>           Print the stored values of a table or an index
   literust find <file.db> <table> <rowid>  Search for one row and show the pages on the way
   literust create <file.db>                Create a database without tables
   literust log <file.db>                   List the frames of the write-ahead log
@@ -111,25 +111,28 @@ fn info(out: &mut impl Write, path: &Path) -> CliResult {
 fn tables(out: &mut impl Write, path: &Path) -> CliResult {
     let db = Database::open(path)?;
     let schema = db.schema()?;
-    let mut tables = vec![(SCHEMA_TABLE, db.table(SCHEMA_TABLE))];
+    let mut trees = vec![(SCHEMA_TABLE, measure_table(db.table(SCHEMA_TABLE)))];
     for object in &schema {
-        if object.kind == ObjectKind::Table {
-            tables.push((&object.name, db.rows(object)));
+        match object.kind {
+            ObjectKind::Table => trees.push((&object.name, measure_table(db.rows(object)))),
+            ObjectKind::Index => {
+                trees.push((&object.name, db.index(&object.name).and_then(measure_index)));
+            }
+            ObjectKind::View | ObjectKind::Trigger => {}
         }
     }
 
-    let widths = tables.iter().map(|(name, _)| name.chars().count());
+    let widths = trees.iter().map(|(name, _)| name.chars().count());
     let width = widths.max().unwrap_or(0);
     writeln!(
         out,
         "{:<width$}  {:>9}  {:>6}  {:>9}",
-        "table", "root page", "levels", "rows"
+        "name", "root page", "levels", "rows"
     )?;
-    for (name, table) in tables {
-        match table {
-            Ok(mut table) => {
-                let (levels, rows) = measure(&mut table)?;
-                let root = table.root().get();
+    for (name, tree) in trees {
+        match tree {
+            Ok(Tree { root, levels, rows }) => {
+                let root = root.get();
                 writeln!(out, "{name:<width$}  {root:>9}  {levels:>6}  {rows:>9}")?;
             }
             Err(err @ Error::Unsupported(_)) => writeln!(out, "{name:<width$}  {err}")?,
@@ -139,22 +142,62 @@ fn tables(out: &mut impl Write, path: &Path) -> CliResult {
     Ok(())
 }
 
-/// Returns the number of levels in the tree and the number of rows.
-fn measure(table: &mut TableCursor<'_>) -> literust::Result<(usize, u64)> {
-    if !table.first()? {
-        return Ok((1, 0)); // an empty table is one empty page
-    }
-    let levels = table.path().count();
-    let mut rows = 1;
-    while table.advance()? {
-        rows += 1;
-    }
-    Ok((levels, rows))
+struct Tree {
+    root: PageNo,
+    levels: usize,
+    rows: u64,
 }
 
-fn dump(out: &mut impl Write, path: &Path, table: &OsStr) -> CliResult {
+fn measure_table(table: literust::Result<TableCursor<'_>>) -> literust::Result<Tree> {
+    let mut table = table?;
+    let mut tree = Tree {
+        root: table.root(),
+        levels: 1, // an empty tree is one empty page
+        rows: 0,
+    };
+    let mut found = table.first()?;
+    while found {
+        tree.levels = tree.levels.max(table.path().count());
+        tree.rows += 1;
+        found = table.advance()?;
+    }
+    Ok(tree)
+}
+
+/// Does the same for an index, where the entries are on every level.
+fn measure_index(mut index: IndexCursor<'_>) -> literust::Result<Tree> {
+    let mut tree = Tree {
+        root: index.root(),
+        levels: 1,
+        rows: 0,
+    };
+    let mut found = index.first()?;
+    while found {
+        tree.levels = tree.levels.max(index.path().count());
+        tree.rows += 1;
+        found = index.advance()?;
+    }
+    Ok(tree)
+}
+
+fn dump(out: &mut impl Write, path: &Path, name: &OsStr) -> CliResult {
     let db = Database::open(path)?;
-    let mut table = db.table(&table.to_string_lossy())?;
+    let name = &name.to_string_lossy();
+    let schema = db.schema()?;
+    // A table and an index never have the same name.
+    if schema
+        .iter()
+        .any(|object| object.kind == ObjectKind::Index && object.name.eq_ignore_ascii_case(name))
+    {
+        let mut index = db.index(name)?;
+        index.first()?;
+        while let Some(entry) = index.entry()? {
+            writeln!(out, "{}", list(&entry))?;
+            index.advance()?;
+        }
+        return Ok(());
+    }
+    let mut table = db.table(name)?;
     table.first()?;
     while write_row(out, &table)? {
         table.advance()?;
@@ -199,14 +242,13 @@ fn write_row(out: &mut impl Write, table: &TableCursor<'_>) -> Result<bool, Box<
     let (Some(rowid), Some(record)) = (table.rowid(), table.record()?) else {
         return Ok(false);
     };
-    let values = record::decode(&record)?;
-    write!(out, "{rowid}  (")?;
-    for (i, value) in values.iter().enumerate() {
-        let separator = if i == 0 { "" } else { ", " };
-        write!(out, "{separator}{value}")?;
-    }
-    writeln!(out, ")")?;
+    writeln!(out, "{rowid}  {}", list(&record::decode(&record)?))?;
     Ok(true)
+}
+
+fn list(values: &[Value]) -> String {
+    let values: Vec<String> = values.iter().map(Value::to_string).collect();
+    format!("({})", values.join(", "))
 }
 
 /// Lists the frames of the log, also those that do not count.

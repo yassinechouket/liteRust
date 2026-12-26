@@ -432,7 +432,7 @@ fn damaged_trees_are_errors() {
             vec![(2, interior(3), vec![]), (3, LEAF, vec![])],
         ),
         (
-            "a chain of overflow pages has a loop",
+            "two pointers lead to the same page",
             vec![(2, LEAF, vec![with_overflow(1200, 4)])],
         ),
         (

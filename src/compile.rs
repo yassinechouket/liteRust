@@ -8,12 +8,15 @@ mod builder;
 mod change;
 mod create;
 mod expression;
+mod index;
+mod plan;
 mod table;
 
-use builder::Builder;
+use builder::{Builder, Label};
+use index::Index;
 use table::{ColumnRef, Table};
 
-use crate::schema::SchemaObject;
+use crate::schema::Schema;
 use crate::sql::ast::{ExplainMode, Expr, ResultColumn, Select, Statement};
 use crate::vdbe::{CursorId, Insn, Program, Reg};
 use crate::{Error, Result};
@@ -24,16 +27,16 @@ use crate::{Error, Result};
 ///
 /// Returns [`Error::Unsupported`] if liteRust cannot run this statement yet, and other errors if
 /// a name is unknown.
-pub fn compile(statement: &Statement, schema: &[SchemaObject]) -> Result<Program> {
+pub(crate) fn compile(statement: &Statement, schema: &Schema) -> Result<Program> {
     match statement {
         Statement::Select(select) => select_program(select, schema),
         Statement::Insert(insert) => change::insert(insert, schema),
         Statement::Update(update) => change::update(update, schema),
         Statement::Delete(delete) => change::delete(delete, schema),
         Statement::CreateTable(create) => create::create_table(create, schema),
-        Statement::CreateIndex(_) | Statement::DropIndex { .. } => {
-            Err(Error::Unsupported("indexes"))
-        }
+        Statement::CreateIndex(create) => create::create_index(create, schema),
+        Statement::DropIndex { name, if_exists } => create::drop_index(name, *if_exists, schema),
+        Statement::Analyze => create::analyze(schema),
         Statement::DropTable { .. } => Err(Error::Unsupported("DROP TABLE")),
         Statement::Begin(_) | Statement::Commit | Statement::Rollback => {
             Err(Error::Unsupported("EXPLAIN for a transaction"))
@@ -44,8 +47,8 @@ pub fn compile(statement: &Statement, schema: &[SchemaObject]) -> Result<Program
         } => Ok(compile(statement, schema)?.explain()),
         Statement::Explain {
             mode: ExplainMode::QueryPlan,
-            ..
-        } => Err(Error::Unsupported("EXPLAIN QUERY PLAN")),
+            statement,
+        } => Ok(compile(statement, schema)?.explain_plan()),
     }
 }
 
@@ -63,14 +66,18 @@ struct Scope<'a> {
     table: &'a Table,
     /// The name of the table in this statement, which can be an alias.
     name: &'a str,
-    row: Row,
+    row: Row<'a>,
 }
 
 /// Where the values of a row are.
 #[derive(Debug, Clone, Copy)]
-enum Row {
+enum Row<'a> {
+    /// There is no row yet, but the names of its columns are known.
+    Nowhere,
     /// The current row of a cursor.
     Cursor(CursorId),
+    /// The current entry of an index that has all needed columns.
+    Entry { cursor: CursorId, index: &'a Index },
     /// A new row that is not stored yet. The first column is in the register `first`.
     Registers { rowid: Reg, first: Reg },
 }
@@ -90,13 +97,13 @@ fn check_supported(select: &Select) -> Result<()> {
 }
 
 /// Finds the table after `FROM`, if there is one.
-fn source_table(select: &Select, schema: &[SchemaObject]) -> Result<Option<Table>> {
+fn source_table(select: &Select, schema: &Schema) -> Result<Option<Table>> {
     check_supported(select)?;
     let from = select.from.first();
     from.map(|from| Table::find(schema, &from.name)).transpose()
 }
 
-fn select_program(select: &Select, schema: &[SchemaObject]) -> Result<Program> {
+fn select_program(select: &Select, schema: &Schema) -> Result<Program> {
     let table = source_table(select, schema)?;
     let mut compiler = Compiler::default();
     let names = compiler.select(select, table.as_ref(), |start, count| Insn::ResultRow {
@@ -127,13 +134,12 @@ impl<'a> Compiler<'a> {
     ///
     /// ```text
     ///         calculate LIMIT and OFFSET
-    ///         Rewind         jump to `end` if the table is empty
-    /// top:    WHERE          jump to `next` if it is not true
+    ///         start of the loop, see `for_each_row`
     ///         SkipRow        jump to `next` for the first rows
     ///         read columns
     ///         on_row
     ///         CountRow       jump to `end` after the last row
-    /// next:   Next           jump to `top` if there is another row
+    /// next:   end of the loop
     /// end:
     /// ```
     fn select(
@@ -142,7 +148,6 @@ impl<'a> Compiler<'a> {
         table: Option<&'a Table>,
         on_row: impl FnOnce(Reg, usize) -> Insn,
     ) -> Result<Vec<String>> {
-        let next = self.code.label();
         let end = self.code.label();
 
         // There is no table yet, so a column in one of these is an error.
@@ -164,61 +169,57 @@ impl<'a> Compiler<'a> {
             Some(offset) => Some(self.integer(offset)?),
         };
 
-        let top = self.code.label();
-        let cursor = match (select.from.first(), table) {
-            (Some(from), Some(table)) => {
-                let cursor = self.code.cursor();
-                let root = table.root;
-                self.code.emit(Insn::OpenRead { cursor, root });
-                self.code.emit(Insn::Rewind {
-                    cursor,
-                    if_empty: end.address(),
-                });
-                self.scope = Some(Scope {
-                    table,
-                    name: from.alias.as_ref().unwrap_or(&from.name),
-                    row: Row::Cursor(cursor),
-                });
-                Some(cursor)
-            }
-            _ => None,
-        };
-        self.code.place(top);
-
+        let from = select.from.first().zip(table);
+        self.scope = from.map(|(from, table)| Scope {
+            table,
+            name: from.alias.as_ref().unwrap_or(&from.name),
+            row: Row::Nowhere,
+        });
         let columns = self.result_columns(&select.columns)?;
-        if let Some(filter) = &select.filter {
-            self.jump_if(filter, false, true, next)?;
-        }
-        if let Some(counter) = offset {
-            self.code.emit(Insn::SkipRow {
-                counter,
-                target: next.address(),
-            });
-        }
-        let start = self.code.registers(columns.len());
-        for (i, column) in columns.iter().enumerate() {
+        let mut used = Vec::new();
+        for column in &columns {
             match &column.value {
-                ColumnValue::Expr(expr) => self.value_into(expr, start + i)?,
-                ColumnValue::Column(column) => self.column_into(*column, start + i),
+                ColumnValue::Expr(expr) => self.used_columns(expr, &mut used),
+                ColumnValue::Column(column) => used.push(*column),
             }
         }
-        self.code.emit(on_row(start, columns.len()));
-        if let Some(counter) = limit {
-            self.code.emit(Insn::CountRow {
-                counter,
-                if_done: end.address(),
-            });
-        }
 
-        self.code.place(next);
-        if let Some(cursor) = cursor {
-            self.code.emit(Insn::Next {
-                cursor,
-                if_more: top.address(),
-            });
+        let filter = select.filter.as_ref();
+        let body = |compiler: &mut Self, next: Label| {
+            if let Some(counter) = offset {
+                compiler.code.emit(Insn::SkipRow {
+                    counter,
+                    target: next.address(),
+                });
+            }
+            let start = compiler.code.registers(columns.len());
+            for (i, column) in columns.iter().enumerate() {
+                match &column.value {
+                    ColumnValue::Expr(expr) => compiler.value_into(expr, start + i)?,
+                    ColumnValue::Column(column) => compiler.column_into(*column, start + i),
+                }
+            }
+            compiler.code.emit(on_row(start, columns.len()));
+            if let Some(counter) = limit {
+                compiler.code.emit(Insn::CountRow {
+                    counter,
+                    if_done: end.address(),
+                });
+            }
+            Ok(())
+        };
+        if self.scope.is_some() {
+            self.for_each_row(filter, used, None, body)?;
+        } else {
+            self.code.add_to_plan("SCAN CONSTANT ROW".to_owned());
+            let next = self.code.label();
+            if let Some(filter) = filter {
+                self.jump_if(filter, false, true, next)?;
+            }
+            body(self, next)?;
+            self.code.place(next);
         }
         self.code.place(end);
-        self.scope = None;
         Ok(columns.into_iter().map(|column| column.name).collect())
     }
 
@@ -279,12 +280,7 @@ impl<'a> Compiler<'a> {
         let (Expr::Column { table, name }, Some(scope)) = (expr, self.scope) else {
             return Ok(expr.to_string());
         };
-        let column = match self.resolve(table.as_deref(), name)? {
-            ColumnRef::Stored(column) => Some(column),
-            ColumnRef::Rowid => scope.table.rowid_column,
-        };
-        Ok(column
-            .map_or("rowid", |column| &scope.table.columns[column].name)
-            .to_owned())
+        let column = self.resolve(table.as_deref(), name)?;
+        Ok(scope.table.name_of(column).to_owned())
     }
 }

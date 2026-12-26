@@ -169,6 +169,17 @@ impl CompareOp {
         }
     }
 
+    /// Returns the operator for exchanged operands, so `a < b` becomes `b > a`.
+    pub(crate) fn reverse(self) -> Self {
+        match self {
+            Self::Less => Self::Greater,
+            Self::LessOrEqual => Self::GreaterOrEqual,
+            Self::Greater => Self::Less,
+            Self::GreaterOrEqual => Self::LessOrEqual,
+            Self::Equal | Self::NotEqual | Self::Is | Self::IsNot => self,
+        }
+    }
+
     fn symbol(self) -> &'static str {
         match self {
             Self::Equal => "=",

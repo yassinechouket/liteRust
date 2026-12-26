@@ -35,6 +35,8 @@ pub enum Statement {
         /// `IF EXISTS`: a missing index is not an error.
         if_exists: bool,
     },
+    /// `ANALYZE`: counts the rows and the different keys of every index, for the planner.
+    Analyze,
     /// Starts a transaction.
     Begin(TransactionMode),
     /// Saves the changes of a transaction. `END` means the same.
@@ -221,8 +223,8 @@ pub struct CreateTable {
     pub strict: bool,
     /// The statement as it was written, without `IF NOT EXISTS`.
     ///
-    /// The database stores this text, and reads the columns from it later. It is the only text
-    /// in the tree, so two trees with the same meaning can differ here.
+    /// The database stores this text, and reads the columns from it later. It is a text in
+    /// the tree, so two trees with the same meaning can differ here.
     pub text: String,
 }
 
@@ -288,6 +290,8 @@ pub struct CreateIndex {
     pub table: String,
     /// The columns, in the order of the key.
     pub columns: Vec<IndexedColumn>,
+    /// The statement as it was written, without `IF NOT EXISTS`, as for [`CreateTable`].
+    pub text: String,
 }
 
 /// One column of an index or a key.
