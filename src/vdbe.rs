@@ -517,7 +517,7 @@ impl Machine {
                     dest,
                 } => {
                     let value = self.cursors[*cursor].column(access.pager(), *column)?;
-                    registers[*dest] = value.unwrap_or_else(|| default.into()).into();
+                    registers[*dest].assign(value.unwrap_or_else(|| default.into()));
                 }
                 Insn::Rowid { cursor, dest } => {
                     let rowid = self.cursors[*cursor].rowid(access.pager())?;
@@ -529,7 +529,7 @@ impl Machine {
                     }
                 }
 
-                Insn::Load { value, dest } => registers[*dest] = value.clone(),
+                Insn::Load { value, dest } => registers[*dest].assign(value.into()),
                 Insn::Copy { from, dest } => registers[*dest] = registers[*from].clone(),
                 Insn::Arithmetic {
                     op,

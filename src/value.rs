@@ -26,6 +26,17 @@ pub enum Value {
 }
 
 impl Value {
+    /// Replaces the value with a copy of another one. A text keeps its memory for the new text.
+    pub(crate) fn assign(&mut self, new: ValueRef<'_>) {
+        match (self, new) {
+            (Self::Text(text), ValueRef::Text(new)) => {
+                text.clear();
+                text.push_str(new);
+            }
+            (value, new) => *value = new.into(),
+        }
+    }
+
     /// Returns the name of the storage class, as the function `typeof` does.
     pub(crate) fn type_name(&self) -> &'static str {
         match self {
