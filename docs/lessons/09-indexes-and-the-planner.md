@@ -42,7 +42,7 @@ For one row, the machine looked at every page of the table. Now with an index:
 
 ```text
 literust> CREATE INDEX by_name ON people(name);
-pages: 187413 used, 1226 read from the files
+pages: 1482 used, 1226 read from the files
 literust> SELECT id, city FROM people WHERE name = 'person 04242';
 44318|city 124
 pages: 7 used, 2 read from the files
@@ -221,13 +221,13 @@ Sometimes the guess is wrong. In our table, 80 % of all names are larger than `p
 ```text
 literust> SELECT note FROM people WHERE name > 'person 1';
 ...
-pages: 120217 used
+pages: 120204 used
 literust> SELECT note FROM people WHERE name || '' > 'person 1';
 ...
 pages: 1225 used
 ```
 
-The first query uses the index, because the planner expects a quarter of the rows. It jumps through the table 40,000 times. The second query hides the column in an expression, so the planner has to scan, and this needs only 1 % of the page visits. **An index does not make everything faster.** SQLite makes the same choice here. In the [benchmarks](../BENCHMARKS.md), the way through the index takes 4 times as long as the scan.
+The first query uses the index, because the planner expects a quarter of the rows. It jumps through the table 40,000 times. The second query hides the column in an expression, so the planner has to scan, and this needs only 1 % of the page visits. **An index does not make everything faster.** SQLite makes the same choice here. In the [benchmark](../benchmarks/step-09-indexes.md), the way through the index takes 4 times as long as the scan.
 
 ### ANALYZE counts instead of guessing
 
@@ -323,12 +323,12 @@ The second large test changes tables with random indexes. After each script, SQL
 
 ## How fast is it?
 
-[docs/BENCHMARKS.md](../BENCHMARKS.md) has the times for searches and changes, with SQLite next to them. [Lesson 9b](09b-make-it-faster.md) then makes liteRust faster. The short version at the end of this step:
+The [benchmark of step 9](../benchmarks/step-09-indexes.md) has the times for searches and changes, with SQLite next to them. [Lesson 9b](09b-make-it-faster.md) then makes liteRust faster. The short version at the end of this step:
 
 - With an index, a search for one name takes 0.16 ms and not 66 ms.
 - The first index doubles the time of an `INSERT`.
 - For 80% of the rows, the index is 4 times slower than a scan.
-- Our `CREATE INDEX` is more than 13 times slower than the one of SQLite, which sorts first.
+- Our `CREATE INDEX` is more than 13 times slower than the one of SQLite, which sorts first. [Lesson 10](10-sort-group-and-join.md) does this too.
 
 ## What is missing
 
@@ -341,7 +341,6 @@ The second large test changes tables with random indexes. After each script, SQL
 - **Partial indexes** (`CREATE INDEX ... WHERE`) and **indexes on expressions**. liteRust can read a table that has one, but it cannot change it.
 - **`ANALYZE` for one table**, and the examples in `sqlite_stat4`.
 - **`REINDEX`, `DROP TABLE`, and `WITHOUT ROWID`.** The last one stores a whole table as an index tree.
-- **The order of an index for `ORDER BY`.** This comes in step 10.
 
 ## Compare with Turso
 
@@ -372,7 +371,7 @@ The planner of Turso is in [`core/translate/optimizer/`](https://github.com/turs
 
 	<details><summary>Answer</summary>
 
-	Both read the same 40,000 entries. The first query finds everything in the index, which is then a covering index, and uses 217 pages. The second one needs `note`, so it searches in the table 40,000 times, with three pages for each. This makes 120,217.
+	Both read the same 40,000 entries. The first query finds everything in the index, which is then a covering index, and uses 204 pages. The second one needs `note`, so it searches in the table 40,000 times, with three pages for each. This makes 120,204.
 
 	</details>
 
@@ -392,11 +391,11 @@ The planner of Turso is in [`core/translate/optimizer/`](https://github.com/turs
 
 	</details>
 
-5. `CREATE INDEX` used 187,413 pages for a table of 1,225 pages. Where do they come from, and how could it be faster?
+5. At the end of this step, the `CREATE INDEX` from the start used 187,413 pages for a table of 1,225 pages. You see only 1,482, because of [step 10](10-sort-group-and-join.md). Where did they come from, and how can it be faster?
 
 	<details><summary>Answer</summary>
 
-	Each of the 50,000 rows needs its own search from the root of the index, with up to three pages, and the same pages are used again and again. SQLite first sorts all entries, and then appends each one at the end of the tree. Every page is then written once and is almost full. Step 10 brings the sorting.
+	Each of the 50,000 rows needs its own search from the root of the index, with up to three pages, and the same pages are used again and again. SQLite first sorts all entries, and then appends each one at the end of the tree. Every page is then written once and is almost full.
 
 	</details>
 

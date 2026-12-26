@@ -28,7 +28,7 @@ cargo test
 cargo bench
 ```
 
-- With only a file name, liteRust starts a shell for SQL, such as `SELECT`, `INSERT`, `CREATE INDEX`, and `BEGIN`. `.help` lists its commands. `EXPLAIN` shows the program of a statement, `EXPLAIN QUERY PLAN` shows which index it uses, and `.stats on` counts the pages that it reads.
+- With only a file name, liteRust starts a shell for SQL, such as `SELECT` with joins and groups, `INSERT`, `CREATE INDEX`, and `BEGIN`. `.help` lists its commands. `EXPLAIN` shows the program of a statement, `EXPLAIN QUERY PLAN` shows which index it uses, and `.stats on` counts the pages that it reads.
 - `create` makes a new, empty database. It never overwrites a file.
 - `info` shows the header of a SQLite database.
 - `tables` lists the tables and indexes, with the size of their trees.
@@ -37,7 +37,7 @@ cargo bench
 - `log` lists the pages in the write-ahead log. The log is usually empty when no program uses the database.
 - `record` decodes the bytes of one row.
 - `parse` shows how liteRust understands SQL, with parentheses around every operator.
-- `cargo bench` measures searches and changes, with and without indexes. `cargo bench -- searches` runs only the first half. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains the results.
+- `cargo bench` compares the speed with SQLite. The [benchmarks](docs/benchmarks/README.md) have one page for each measured step, and a table that shows the progress.
 
 ## Progress
 
@@ -54,8 +54,8 @@ cargo bench
 | 8 | [Transactions and recovery](docs/lessons/08-transactions-and-recovery.md) | Done |
 | 9 | [Indexes and the planner](docs/lessons/09-indexes-and-the-planner.md) | Done |
 | 9b | [Make it faster](docs/lessons/09b-make-it-faster.md) | Done |
-| 10 | Sort, group, and join | Next |
-| 11 | Async I/O and simulation | |
+| 10 | [Sort, group, and join](docs/lessons/10-sort-group-and-join.md) | Done |
+| 11 | Async I/O and simulation | Next |
 | 12 | Concurrent writers | |
 
 Each step on `main` has a git tag, such as `step-00`.

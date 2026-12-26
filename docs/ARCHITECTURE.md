@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 9 are finished. SQL can read and change one table at a time, and a planner chooses the index for it. A commit is safe against a crash.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 10 are finished. SQL can join, group, and sort the rows of many tables, and a planner chooses the indexes and the order of the loops. A commit is safe against a crash.
 
 ## Layers
 
@@ -27,7 +27,7 @@ Each layer calls only the layer below it.
                |  seek, next, insert, delete
                v
   +-------------------------------------------------------+
-  |  btree     keys and rows  ->  pages                   |  steps 2, 4, 9
+  |  btree     keys and rows  ->  pages                   |  steps 2, 4, 9, 10
   +-------------------------------------------------------+
                |  read page N, change page N
                v
@@ -44,6 +44,8 @@ Each layer calls only the layer below it.
      format    varint, record, header, page and cell layout  step 1, 2
                (used by btree, pager, and wal)
      schema    the list of tables, read from sqlite_schema   step 2
+     sorter    sorts rows in memory and in temporary files   step 10
+               (used by vdbe, next to btree)
      database  opens a file, runs queries and changes        steps 2, 6, 7
 ```
 
@@ -56,16 +58,19 @@ A layer is useful when the layer above it can forget something.
 | `io` | Which operating system runs, and whether the file is real |
 | `pager` | Where a page is now: in the cache, in the log, or in the database file |
 | `btree` | That pages exist. It sees sorted keys and rows |
+| `sorter` | Whether the rows fit into memory, and every rule about their order |
 | `vdbe` | How a cursor moves. It sees registers and jumps |
 | `compile` | How SQL was written. It sees a tree |
 
 The SQL layer has four parts. `sql::lexer` splits the text into tokens. `sql::parser` reads statements, and `sql::expression` reads expressions. `sql::print` writes a tree as SQL again. Several spellings give the same tree, so `compile` has fewer cases. The parser does not know which tables exist.
 
-The compiler has seven parts. `compile::table` reads the columns and the rules of a table from its `CREATE TABLE` text, and `compile::index` does the same for an index. `compile::plan` chooses how to find the rows, and writes the loop around them. `compile::expression` writes the code for values and conditions. `compile::change` writes the code for `INSERT`, `UPDATE`, and `DELETE`, and `compile::create` the code for `CREATE`, `DROP INDEX`, and `ANALYZE`. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
+The compiler has nine parts. `compile::table` reads the columns and the rules of a table from its `CREATE TABLE` text, and `compile::index` does the same for an index. `compile::select` finds out what each name in a query means, and connects the stations of the query. `compile::plan` chooses how to find the rows and in which order, and writes the loops around them. `compile::aggregate` writes the code for groups. `compile::expression` writes the code for values and conditions. `compile::change` writes the code for `INSERT`, `UPDATE`, and `DELETE`, and `compile::create` the code for `CREATE`, `DROP INDEX`, and `ANALYZE`. `compile::builder` collects the instructions and fills in the jump targets at the end. The result is a `Program`, which does not change while it runs.
 
-The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. The machine stops at each `ResultRow` and goes on when the caller asks for the next row. For a change, `vdbe::execute` runs the program to its end, and then commits or rolls back. The machine borrows the pager only while it runs. `vdbe::insn` lists the instructions. `vdbe::current` finds the values in the record under a cursor, and decodes one only when an instruction reads it. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
+The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. The machine stops at each `ResultRow` and goes on when the caller asks for the next row. For a change, `vdbe::execute` runs the program to its end, and then commits or rolls back. The machine borrows the pager only while it runs. `vdbe::insn` lists the instructions. `vdbe::current` finds the values in the record under a cursor, and decodes one only when an instruction reads it. `vdbe::operator`, `vdbe::pattern`, and `vdbe::function` calculate values. `vdbe::aggregate` makes one value from many rows. The rules for conversions and comparisons are in `value`, because the compiler and the machine both need them.
 
-The B-tree has three parts of its own. `btree::write` changes rows, `btree::index` reads and changes index trees, and `btree::balance` splits and merges the pages of both kinds. After an error, they call `Pager::undo`, so a half-finished split is never committed.
+The sorter has two parts. `sorter::key` encodes a key so that a comparison of bytes gives the order of the query. `sorter::merge` writes sorted runs to a temporary file, and merges them. The sorter does not use the pager, because its rows are not part of the database.
+
+The B-tree has four parts of its own. `btree::write` changes rows, `btree::index` reads and changes index trees, and `btree::balance` splits and merges the pages of both kinds. `btree::load` builds a new index from sorted entries. After an error, they call `Pager::undo`, so a half-finished split is never committed.
 
 The pager has four parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages. `pager::wal` finds the newest version of a page in the log, and adds new ones. `pager::transaction` decides who may read and write, and holds the locks. The layout of the log is in `format::wal`.
 
@@ -81,6 +86,7 @@ The pager boundary matters most. In step 3, `commit` wrote changed pages into th
 | `file.db-wal` | The log, with every page that has changed since then |
 | `file.db-shm` | Nothing. A writer locks this file, so there is only one at a time |
 | `file.db-journal` | Old pages of a transaction that SQLite did not finish. We only look whether it is there |
+| a temporary file | Sorted runs of a query that does not fit into memory. It has a random name in the directory for temporary files, and disappears with the query |
 
 A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-shm`. A checkpoint needs both files for itself, because it changes the database file, and empties the log at the end. The first commit to a database with a rollback journal also needs both, because SQLite does not notice a new log while it reads. [Lesson 8](lessons/08-transactions-and-recovery.md) explains why this is enough.
 
@@ -128,6 +134,8 @@ enum Insn {
 	Next { cursor: usize, if_more: usize },
 	SeekIndex { cursor: usize, key: Vec<usize>, after: bool, if_none: usize },
 	FollowIndex { index: usize, table: usize },
+	SorterInsert { cursor: usize, key: usize, key_count: usize, start: usize, count: usize },
+	AggFinal { aggregate: &'static Aggregate, accumulator: usize, dest: usize },
 	Halt,
 	// ...
 }
@@ -147,6 +155,17 @@ enum Insn {
 [Lesson 0](lessons/00-big-picture.md) shows the real bytecode and the real bytes for this query.
 
 With an index on `age`, step 3 is different. `SeekIndex` jumps to the first entry after 50, and `FollowIndex` finds the row for each entry. [Lesson 9](lessons/09-indexes-and-the-planner.md) explains how the planner decides.
+
+### With a join, groups, and a sort
+
+`SELECT city, count(*) FROM users JOIN visits ON ... GROUP BY city ORDER BY count(*)` has more stations:
+
+1. The planner puts the loops into the order that costs the least.
+2. The loops give each row to a sorter, because the rows of a city must come together.
+3. A second loop reads the sorter. `AggStep` counts the rows of a city, and `AggFinal` ends each group.
+4. The groups go to a second sorter, and a third loop shows its rows.
+
+If an index already gives the right order, the planner leaves out a sorter. [Lesson 10](lessons/10-sort-group-and-join.md) explains each station.
 
 ## Path of one change
 
@@ -176,7 +195,9 @@ Use this table to compare each module with the original. The sizes are lines of 
 | `pager::wal`, `pager::transaction` | `core/storage/wal.rs` | 11,333 |
 | `sql` | `sqlite/parser/src/parser.rs` | 13,332 |
 | `vdbe` | `core/vdbe/execute.rs` | 20,817 |
+| `sorter` | `core/vdbe/sorter.rs` | 1,953 |
 | `compile` | `core/translate/` | many files |
+| `compile::plan` | `core/translate/optimizer/` | many files |
 | `io` | `core/io/` | many files |
 | MVCC | `core/mvcc/` | many files |
 
