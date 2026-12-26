@@ -1,7 +1,7 @@
 //! Measures what an index saves in searches, and what it costs in changes.
 //!
 //! Run it with `cargo bench`. It needs about three minutes and prints the tables of
-//! `docs/BENCHMARKS.md`. SQLite does the same work on a copy of the same file, with a cache of
+//! `docs/BENCHMARKS.md`. `cargo bench -- searches` and `cargo bench -- changes` run one half. SQLite does the same work on a copy of the same file, with a cache of
 //! nearly the same size. Every answer of the two engines is compared, so a fast but wrong run
 //! stops the program.
 
@@ -180,9 +180,16 @@ fn main() {
     let dir = TempDir::new();
     let source = dir.0.join("source.db");
     fill(&source);
-    searches(&dir, &source);
-    loads(&dir, &source);
-    index_creation(&dir, &source);
+    // Cargo adds an argument of its own, which starts with `--`.
+    let part = env::args().skip(1).find(|arg| !arg.starts_with("--"));
+    let wants = |name: &str| part.as_deref().is_none_or(|part| part == name);
+    if wants("searches") {
+        searches(&dir, &source);
+    }
+    if wants("changes") {
+        loads(&dir, &source);
+        index_creation(&dir, &source);
+    }
 }
 
 /// Creates the table of lesson 9. The names are in a mixed order.
@@ -249,8 +256,11 @@ fn search(
 ) {
     let mut ours = LiteRust::open(&dir.copy(path, "ours.db"));
     let mut theirs = Sqlite::open(&dir.copy(path, "theirs.db"));
-    ours.change(start);
-    theirs.change(start);
+    // A program that has saved something has a log, and each query must look into it.
+    for sql in ["CREATE TABLE used(a)", start] {
+        ours.change(sql);
+        theirs.change(sql);
+    }
     let pages = |db: &LiteRust| {
         let stats = db.0.cache_stats();
         stats.hits + stats.misses
