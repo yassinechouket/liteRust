@@ -82,7 +82,7 @@ The pager boundary matters most. In step 3, `commit` wrote changed pages into th
 | `file.db-shm` | Nothing. A writer locks this file, so there is only one at a time |
 | `file.db-journal` | Old pages of a transaction that SQLite did not finish. We only look whether it is there |
 
-A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-shm`. A checkpoint needs both files for itself, because it changes the database file, and empties the log at the end. [Lesson 8](lessons/08-transactions-and-recovery.md) explains why this is enough.
+A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-shm`. A checkpoint needs both files for itself, because it changes the database file, and empties the log at the end. The first commit to a database with a rollback journal also needs both, because SQLite does not notice a new log while it reads. [Lesson 8](lessons/08-transactions-and-recovery.md) explains why this is enough.
 
 ## Core types
 

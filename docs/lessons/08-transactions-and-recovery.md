@@ -229,6 +229,7 @@ When a new transaction starts, the log can be longer, or a checkpoint can have e
 |---|---|---|
 | Reader | Shared | |
 | Writer | Shared | Exclusive |
+| Writer that creates the first log | Exclusive, while it saves | Exclusive |
 | Checkpoint | Exclusive | Exclusive |
 
 Many can have a shared lock at the same time, but an exclusive lock allows nobody else. The table gives these rules:
@@ -236,10 +237,44 @@ Many can have a shared lock at the same time, but an exclusive lock allows nobod
 - Readers and one writer never wait for each other. The writer only adds frames that no reader looks at.
 - There is only one writer. A second one gets the error "database is locked".
 - A checkpoint needs the database for itself, because it overwrites pages that a reader could need.
+- The first commit to a database with a rollback journal needs it too. The next section explains why.
 
 The operating system keeps the locks. When a program crashes, its locks are gone, so nobody has to clean up.
 
 **A reader cannot always become a writer.** Imagine that two programs read "Ada has 100" at the same time. Both subtract 70, and both write 30. One of the two payments is lost. So liteRust compares the log again before the first change of a transaction. If somebody has committed since the snapshot, the change fails with "database is locked". You must end the transaction and start again, because your data is old. `BEGIN IMMEDIATE` avoids this. It takes the lock for writing first, and only then the snapshot.
+
+### The first log
+
+SQLite creates its databases in the older mode, with a rollback journal. The first commit by liteRust switches the database to the log. My first version did this with the locks of a normal writer, and it could lose a transaction of SQLite:
+
+```text
+SQLite    BEGIN, and reads. There is no log, so it uses only bank.db
+liteRust  changes Ada, and commits. This creates the log
+SQLite    changes Ben, and commits. It still knows no log, and writes into bank.db
+everyone  reads the page from the log, where Ben has his old balance
+```
+
+SQLite reported success, but its change was gone, without any error. The reason is that SQLite looks for a log only when it starts to read. A connection that is already reading does not notice a new one.
+
+So the first commit must wait until nobody is reading, and that is what an exclusive lock on the database means. SQLite takes the same lock when it switches the mode. If somebody is reading, the commit fails with "database is locked", and nothing has changed. After `BEGIN`, the transaction stays open, and you can try `COMMIT` again. Later commits do not need the lock, because then everybody knows the log.
+
+**There is a gap between two locks.** Windows cannot turn a shared lock into an exclusive one. We must give the first one back and then ask for the second, and SQLite can commit between these two steps. Our pages would then be out of date. So after we have the lock, we read the header of the database file again. SQLite counts its commits there, in the change counter. If the header is different, if there is a journal of a crashed program, or if we get no lock at all, we undo the transaction and report an error.
+
+An independent review of this change found two more cases:
+
+- **A new database.** `Pager::create` checked that the file is empty, and then wrote the first page. SQLite could use the empty file in between. Now `create` also takes the exclusive lock first.
+- **A log that is already there.** A crash can leave a log that has only its header. The database still says "rollback journal", but SQLite uses such a log. Nobody can miss it, so we do not need the lock, and we avoid the gap.
+
+The reviewer also wrote a simulation, with two connections of liteRust and two of SQLite that do random things to one real database. I ran the old and the new code with the same random numbers, on Windows:
+
+| Code | Random scripts | Scripts that lost a commit |
+|---|---|---|
+| Without the lock | 2,130 | 3 |
+| With the lock | 1,986 | 0 |
+
+The mistake is rare, and that is why the tests of this step did not find it at first.
+
+You will meet this pattern in many programs: **whenever you give back a lock, everything that you checked under it can be wrong.** Check it again.
 
 ## Algorithm 4. The checkpoint
 
@@ -326,6 +361,11 @@ It is tempting to write the first transaction directly into the new file, becaus
 | `a_reader_notices_a_new_end_of_the_log` | Frames that we have seen were replaced by others |
 | `a_reader_follows_a_log_that_starts_again` | A checkpoint of another connection, and a log that has only a header |
 | `a_known_log_does_not_hide_a_new_journal` | We look for a journal at each start, also when the log is there. [Lesson 9b](09b-make-it-faster.md) explains why |
+| `the_first_log_waits_until_sqlite_has_finished_reading` | Real SQLite reads while we create the log, and no change is lost. Only on Windows |
+| `only_the_first_log_needs_the_database_for_itself` | A reader stops only the first commit, and you can try it again |
+| `a_change_between_two_locks_is_not_lost` | SQLite commits or crashes in the gap between our two locks |
+| `a_log_that_is_already_there_needs_no_other_lock` | A log with only a header, or one that SQLite continued |
+| `a_new_database_does_not_replace_the_one_of_somebody_else` | SQLite uses the empty file before we write the first page |
 | `a_read_error_does_not_hide_a_commit` | A read error is reported, and the next query sees the newest state |
 | `a_read_error_undoes_only_its_own_statement` | The transaction goes on after an error of the disk |
 | `damaged_logs_mean_the_same_as_in_sqlite` | Random damage, and both engines recover the same bytes |
@@ -363,7 +403,7 @@ After the changes, I ran the same simulation again. It made about 69,000 commits
 
 ## What is missing
 
-- **liteRust and SQLite at the same time.** On Windows, their locks exclude each other. On Linux and macOS, there are two kinds of locks that do not see each other. Use one program after the other there.
+- **liteRust and SQLite at the same time.** On Windows, their locks exclude each other. On Linux and macOS, there are two kinds of locks that do not see each other. Use one program after the other there. Otherwise, the first log can still hide a change of SQLite.
 - **Waiting for a writer.** "database is locked" comes at once. SQLite can wait and try again, with `PRAGMA busy_timeout`.
 - **A checkpoint while others read.** SQLite can copy a part of the log while readers are active, because it knows which frame each reader needs. We wait until nobody reads. If there is always a reader, our log grows without a limit.
 - **Shared memory.** SQLite keeps the index of the log in the `-shm` file, and all connections use it. Each of our connections builds its own index. For us, the file is only something to lock, and it stays empty.
@@ -372,7 +412,6 @@ After the changes, I ran the same simulation again. It made about 69,000 commits
 - **`SAVEPOINT`**, which is a transaction inside a transaction.
 - **Rollback journals.** If SQLite crashed in its older mode, a `-journal` file has the old pages. We refuse the database, and you must open it with SQLite once.
 - **Other modes.** A change by liteRust always switches the database to the log, and SQLite then uses it too. `PRAGMA journal_mode = DELETE` in SQLite switches back.
-- **The first change while SQLite reads.** If SQLite has a read transaction open in its older mode, and liteRust makes the first change at this moment, SQLite does not notice the new log. If SQLite then changes the database too, its commit disappears without an error. SQLite prevents this with an exclusive lock when it switches the mode, and we do not take one yet.
 - **Two empty files.** `-wal` and `-shm` stay after the program ends. You can delete them when nobody uses the database, and SQLite does it by itself.
 
 ## Compare with Turso
