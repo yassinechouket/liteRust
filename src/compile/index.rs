@@ -31,6 +31,15 @@ pub(super) struct IndexColumn {
     pub(super) descending: bool,
 }
 
+impl IndexColumn {
+    pub(super) fn order(&self) -> KeyColumn {
+        KeyColumn {
+            collation: self.collation,
+            descending: self.descending,
+        }
+    }
+}
+
 impl Index {
     /// Reads all indexes of a table. The newest one comes first, as in SQLite.
     pub(super) fn all_of<'a>(
@@ -101,12 +110,8 @@ impl Index {
 }
 
 pub(super) fn order_of(columns: &[IndexColumn]) -> Rc<KeyOrder> {
-    let columns = columns.iter().map(|column| KeyColumn {
-        collation: column.collation,
-        descending: column.descending,
-    });
     Rc::new(KeyOrder {
-        columns: columns.collect(),
+        columns: columns.iter().map(IndexColumn::order).collect(),
     })
 }
 

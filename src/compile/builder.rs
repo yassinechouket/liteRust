@@ -19,6 +19,7 @@ impl Label {
 pub(super) struct Builder {
     code: Vec<Insn>,
     register_count: usize,
+    accumulator_count: usize,
     cursor_count: usize,
     /// The address of each label, once it has one.
     labels: Vec<Option<Address>>,
@@ -52,6 +53,12 @@ impl Builder {
         first
     }
 
+    /// Returns the number of a new place for the state of an aggregate function.
+    pub(super) fn accumulator(&mut self) -> usize {
+        self.accumulator_count += 1;
+        self.accumulator_count - 1
+    }
+
     /// Returns the number of the next cursor. The program must open the cursors in this order.
     pub(super) fn cursor(&mut self) -> CursorId {
         self.cursor_count += 1;
@@ -80,6 +87,7 @@ impl Builder {
             code: self.code,
             columns,
             register_count: self.register_count,
+            accumulator_count: self.accumulator_count,
             plan: self.plan,
         }
     }

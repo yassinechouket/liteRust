@@ -202,12 +202,26 @@ impl Table {
 
     /// Finds out what a name means. A column with the name `rowid` hides the real rowid.
     pub(super) fn resolve(&self, name: &str) -> Option<ColumnRef> {
-        match self.column(name) {
-            Some(column) => Some(self.reference(column)),
-            None => ROWID_NAMES
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(name))
-                .then_some(ColumnRef::Rowid),
+        let mut names = ROWID_NAMES.iter();
+        self.named_column(name).or_else(|| {
+            let is_rowid = names.any(|known| known.eq_ignore_ascii_case(name));
+            is_rowid.then_some(ColumnRef::Rowid)
+        })
+    }
+
+    /// The same as [`resolve`](Self::resolve), but without the names that every table has.
+    pub(super) fn named_column(&self, name: &str) -> Option<ColumnRef> {
+        self.column(name).map(|column| self.reference(column))
+    }
+
+    /// Returns a name for a column that nothing else in the table has.
+    ///
+    /// [`resolve`](Self::resolve) turns it into the same column again.
+    pub(super) fn unique_name(&self, column: ColumnRef) -> &str {
+        let is_free = |name: &&&str| self.column(name).is_none();
+        match (column, self.rowid_column) {
+            (ColumnRef::Rowid, None) => ROWID_NAMES.iter().find(is_free).unwrap_or(&"rowid"),
+            _ => self.name_of(column),
         }
     }
 

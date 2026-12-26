@@ -251,6 +251,11 @@ impl Pager {
         Ok(page)
     }
 
+    /// Creates a file for data that does not fit into memory and that nobody needs later.
+    pub(crate) fn create_temporary_file(&self) -> Result<Box<dyn File>> {
+        Ok(self.state.borrow().disk.create_temporary()?)
+    }
+
     /// Returns the bytes of a page, so that you can change them.
     ///
     /// The database header, in the first 100 bytes of page 1, belongs to the pager. Do not

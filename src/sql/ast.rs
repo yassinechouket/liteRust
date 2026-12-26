@@ -121,15 +121,16 @@ pub enum ResultColumn {
 }
 
 /// One table after `FROM`.
-///
-/// `CROSS JOIN` gives the same tree as `JOIN`. It has the same result, but it also tells
-/// SQLite to keep the order of the tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FromTable {
     /// The name in the database.
     pub name: String,
     /// The name in this query.
     pub alias: Option<String>,
+    /// `CROSS JOIN`: the loops over the tables before this one stay outside of its own loop.
+    ///
+    /// The result is the same as for `JOIN`. SQLite uses the word to let people fix the order.
+    pub is_cross: bool,
     /// The condition that joins the table with those before it.
     pub on: Option<Expr>,
 }

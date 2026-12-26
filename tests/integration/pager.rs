@@ -521,6 +521,10 @@ impl Disk for SparseDisk {
     fn create(&self, name: FileName) -> io::Result<Box<dyn File>> {
         self.1.create(name)
     }
+
+    fn create_temporary(&self) -> io::Result<Box<dyn File>> {
+        self.1.create_temporary()
+    }
 }
 
 impl File for SparseFile {

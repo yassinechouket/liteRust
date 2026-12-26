@@ -5,7 +5,7 @@ use rusqlite::Connection;
 
 use crate::change::{Pair, open, sqlite_execute};
 use crate::query::{VALUES, run, sqlite_run};
-use crate::support::{Rng, TempDb, TestDisk, pragma};
+use crate::support::{Rng, TempDb, TestDisk, assert_healthy, pragma};
 
 /// Returns the plan as SQLite's shell shows it, one line for each step.
 fn plan_of(rows: Vec<Vec<Value>>) -> Vec<String> {
@@ -16,24 +16,24 @@ fn plan_of(rows: Vec<Vec<Value>>) -> Vec<String> {
     details.collect()
 }
 
-fn our_plan(db: &Database, sql: &str) -> Vec<String> {
+pub fn our_plan(db: &Database, sql: &str) -> Vec<String> {
     plan_of(run(db, &format!("EXPLAIN QUERY PLAN {sql}")).unwrap())
 }
 
-fn sqlite_plan(conn: &Connection, sql: &str) -> Vec<String> {
+pub fn sqlite_plan(conn: &Connection, sql: &str) -> Vec<String> {
     plan_of(sqlite_run(conn, &format!("EXPLAIN QUERY PLAN {sql}")).unwrap())
 }
 
 /// Lets SQLite plan with the same numbers as liteRust.
 ///
 /// Our build of SQLite also stores samples of the values, which liteRust does not have.
-fn forget_samples(conn: &Connection) {
+pub fn forget_samples(conn: &Connection) {
     conn.execute_batch("DELETE FROM sqlite_stat4; ANALYZE sqlite_schema;")
         .unwrap();
 }
 
 /// Sorts rows, because the order of a result without `ORDER BY` depends on the plan.
-fn sorted(rows: Vec<Vec<Value>>) -> Vec<String> {
+pub fn sorted(rows: Vec<Vec<Value>>) -> Vec<String> {
     let mut rows: Vec<String> = rows.into_iter().map(|row| format!("{row:?}")).collect();
     rows.sort();
     rows
@@ -413,6 +413,19 @@ fn an_index_never_brings_an_error() {
             let sql = format!("DELETE FROM t WHERE {condition}");
             assert_eq!(pair.ours.execute(&sql).unwrap(), 0, "{sql}");
         }
+    }
+    // In a join, the value can come from another table, and nobody knows its type before.
+    pair.run_all("CREATE TABLE u(b); INSERT INTO u VALUES (x'ff');");
+    for value in [
+        "u.b || 'x'",
+        "lower(u.b)",
+        "CAST(u.b AS TEXT)",
+        "u.b",
+        "u.b + 1",
+    ] {
+        let sql = format!("SELECT * FROM u CROSS JOIN t WHERE t.b = 2 AND t.a = {value}");
+        let rows = run(&pair.ours, &sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert!(rows.is_empty(), "{sql}");
     }
     // Most functions cannot fail, so they can be part of a search.
     for value in [
@@ -938,4 +951,152 @@ fn a_cursor_walks_over_the_entries_of_an_index() {
     let error = pair.ours.index("t").unwrap_err();
     assert_eq!(error.to_string(), "no such index: t");
     assert!(sqlite_execute(&pair.conn, "DROP INDEX t").is_err());
+}
+
+/// `CREATE INDEX` fills the pages from the bottom, so the ends of the pages need care.
+#[test]
+fn new_indexes_have_a_correct_tree_for_every_size() {
+    let load = |pair: &Pair, rows: usize, longest: usize| {
+        let sql = format!(
+            "BEGIN; DROP TABLE IF EXISTS t; CREATE TABLE t(a, b);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+            INSERT INTO t SELECT (i * 7919) % 1009, printf('%.*c', (i * i * 31) % {longest}, 'x')
+            FROM n WHERE {rows} > 0; COMMIT;"
+        );
+        pair.conn.execute_batch(&sql).unwrap();
+    };
+    thread::scope(|scope| {
+        // With small pages, one more row can fill a page, or a whole level of the tree.
+        for first in 0..4 {
+            scope.spawn(move || {
+                let mut pair = Pair::with_page_size(&format!("index_load_{first}"), 512);
+                for rows in (first..260).step_by(4) {
+                    load(&pair, rows, 300);
+                    pair.reload();
+                    pair.run("CREATE INDEX i ON t(b, a DESC)").unwrap();
+                    let file = TempDb::new(&format!("index_load_{first}_ours"));
+                    file.write(&pair.file.saved_bytes());
+                    assert_healthy(&file);
+                }
+            });
+        }
+        for (page_size, rows, longest) in [
+            (512, 9_000, 40),
+            (1024, 3_000, 2_000),
+            (4096, 20_000, 90),
+            (65_536, 500, 40_000),
+        ] {
+            scope.spawn(move || {
+                let mut pair = Pair::with_page_size(&format!("index_load_{page_size}"), page_size);
+                load(&pair, rows, longest);
+                pair.reload();
+                for sql in [
+                    "CREATE INDEX i ON t(a, b COLLATE NOCASE)",
+                    "CREATE INDEX j ON t(b DESC)",
+                ] {
+                    pair.run(sql).unwrap();
+                }
+                // Full pages must also survive later changes.
+                let pages = pair.file.saved_bytes().len() / page_size;
+                let expected: usize = pragma::<i64>(&pair.conn, "page_count").try_into().unwrap();
+                assert!(
+                    pages <= expected + expected / 50,
+                    "{pages}, SQLite: {expected}"
+                );
+                pair.run("DELETE FROM t WHERE a BETWEEN 100 AND 180")
+                    .unwrap();
+                pair.run("INSERT INTO t SELECT a + 1, b || a FROM t WHERE a < 50")
+                    .unwrap();
+                pair.finish(&["t"]);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_failed_create_index_leaves_nothing() {
+    let mut pair = Pair::new("index_load_fails");
+    pair.conn
+        .execute_batch(
+            "CREATE TABLE t(a, b);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
+            INSERT INTO t SELECT (i * 7919) % 30011, printf('%.*c', i % 200, 'x') FROM n;
+            INSERT INTO t VALUES (NULL, 1), (NULL, 1);",
+        )
+        .unwrap();
+    pair.reload();
+    let before = pair.file.saved_bytes();
+    // The last row has a value that another row already has.
+    pair.run("INSERT INTO t VALUES (17, 1)").unwrap();
+    pair.run("CREATE UNIQUE INDEX i ON t(a)").unwrap_err();
+    pair.run("DELETE FROM t WHERE b = 1 AND a = 17").unwrap();
+    // More than 3 MB of entries need the temporary file.
+    let create = "CREATE UNIQUE INDEX i ON t(a, b)";
+    for operations in [0, 1, 20, 60] {
+        pair.file.fail_after_temporary(Some(operations));
+        assert!(matches!(pair.ours.execute(create), Err(Error::Io(_))));
+    }
+    pair.file.fail_after_temporary(None);
+    assert_eq!(pair.file.saved_bytes().len(), before.len());
+    pair.run(create).unwrap();
+    pair.run("DROP INDEX i").unwrap();
+    pair.run("CREATE UNIQUE INDEX i ON t(a)").unwrap();
+    pair.finish(&["t"]);
+}
+
+/// The disk fails at every possible moment of `CREATE INDEX`.
+#[test]
+fn a_new_index_is_complete_or_not_there() {
+    let theirs = TempDb::with_page_size("index_disk_errors", 512);
+    let conn = theirs.connect();
+    conn.execute_batch(
+        "CREATE TABLE t(a, b);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+        INSERT INTO t SELECT i * 7919 % 307, printf('%.*c', i % 90, 'x') FROM n;",
+    )
+    .unwrap();
+    let create = "CREATE UNIQUE INDEX i ON t(b, a)";
+    let count = "SELECT count(*) FROM sqlite_schema WHERE type = 'index'";
+    for (fails_to_read, in_transaction) in [(true, false), (true, true), (false, false)] {
+        let mut failures = 0;
+        loop {
+            let disk = TestDisk::with_database(theirs.read());
+            let mut db = open(&disk);
+            if in_transaction {
+                db.execute("BEGIN; INSERT INTO t VALUES (500, 'new')")
+                    .unwrap();
+            }
+            if fails_to_read {
+                disk.fail_after_reads(Some(failures));
+            } else {
+                disk.fail_after(Some(failures));
+            }
+            let result = db.execute(create);
+            disk.fail_after_reads(None);
+            disk.fail_after(None);
+            if in_transaction {
+                db.execute("COMMIT").unwrap();
+            }
+            drop(db);
+
+            let copy = TempDb::with_page_size("index_disk_errors_copy", 512);
+            copy.write(&disk.saved_bytes());
+            assert_healthy(&copy);
+            let conn = copy.connect();
+            let rows: i64 = conn
+                .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, if in_transaction { 301 } else { 300 });
+            let indexes: i64 = conn.query_row(count, [], |row| row.get(0)).unwrap();
+            // If only the last sync fails, the complete index is already in the log.
+            if fails_to_read || result.is_ok() {
+                assert_eq!(indexes, i64::from(result.is_ok()), "{failures}: {result:?}");
+            }
+            if result.is_ok() {
+                break;
+            }
+            failures += 1;
+        }
+        assert!(failures > 20, "only {failures} moments");
+    }
 }

@@ -10,6 +10,7 @@ mod page;
 mod pager;
 mod query;
 mod record;
+mod select;
 mod sql;
 mod support;
 mod transaction;

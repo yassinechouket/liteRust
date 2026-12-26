@@ -10,8 +10,9 @@
 use super::builder::Label;
 use super::expression::children;
 use super::index::{Index, IndexColumn};
+use super::select::{source_tables, split_conditions};
 use super::table::{ColumnRef, Table};
-use super::{Compiler, Row, Scope, source_table};
+use super::{Compiler, Row, Scope, TableColumn};
 use crate::schema::Schema;
 use crate::sql::ast::{Delete, Expr, Insert, InsertSource, OnConflict, Update};
 use crate::value::{Affinity, Collation};
@@ -60,9 +61,9 @@ pub(super) fn insert(insert: &Insert, schema: &Schema) -> Result<Program> {
     if table.is_autoincrement {
         return Err(Error::Unsupported("AUTOINCREMENT"));
     }
-    let source = match &insert.source {
-        InsertSource::Select(select) => source_table(select, schema)?,
-        _ => None,
+    let sources = match &insert.source {
+        InsertSource::Select(select) => source_tables(select, schema)?,
+        _ => Vec::new(),
     };
     let mut compiler = Compiler::default();
     let target = compiler.open_target(&table, insert.on_conflict);
@@ -87,12 +88,11 @@ pub(super) fn insert(insert: &Insert, schema: &Schema) -> Result<Program> {
         }
         InsertSource::Select(select) => {
             let list = compiler.open_list();
-            let columns =
-                compiler.select(select, source.as_ref(), |start, count| Insn::Append {
-                    cursor: list,
-                    start,
-                    count,
-                })?;
+            let columns = compiler.select(select, &sources, |start, count| Insn::Append {
+                cursor: list,
+                start,
+                count,
+            })?;
             let places = Compiler::places(target, insert, columns.len())?;
             compiler.for_each(list, |compiler, _| {
                 compiler.insert_row(target, &places, |compiler| {
@@ -145,12 +145,12 @@ pub(super) fn update(update: &Update, schema: &Schema) -> Result<Program> {
         compiler.read_row(&table, target.cursor, &keys, old.rowid, old.first);
 
         // All new values come from the old row, so `SET a = b, b = a` exchanges two values.
-        compiler.scope = Some(target.scope(Row::Cursor(target.cursor)));
+        compiler.scopes = vec![target.scope(Row::Cursor(target.cursor))];
         for column in 0..table.columns.len() {
             // The register of the rowid column stays NULL, because the key has its value.
             let is_rowid = table.rowid_column == Some(column);
             if !is_rowid && !target.changes(ColumnRef::Stored(column)) {
-                compiler.column_into(ColumnRef::Stored(column), target.first + column);
+                compiler.target_column_into(ColumnRef::Stored(column), target.first + column);
             }
         }
         for (i, (_, value)) in update.changes.iter().enumerate() {
@@ -161,7 +161,7 @@ pub(super) fn update(update: &Update, schema: &Schema) -> Result<Program> {
                 compiler.value_into(value, target.place(changed[i]))?;
             }
         }
-        compiler.scope = None;
+        compiler.scopes.clear();
 
         if !target.changes(ColumnRef::Rowid) {
             compiler.code.emit(Insn::Copy {
@@ -233,6 +233,7 @@ impl<'a> Target<'a> {
             table: self.table,
             name: &self.table.name,
             row,
+            after: 0,
         }
     }
 }
@@ -268,7 +269,7 @@ impl<'a> Compiler<'a> {
         cursor
     }
 
-    fn read_list(&mut self, list: CursorId, column: usize, dest: Reg) {
+    pub(super) fn read_list(&mut self, list: CursorId, column: usize, dest: Reg) {
         self.code.emit(Insn::Column {
             cursor: list,
             column,
@@ -286,19 +287,36 @@ impl<'a> Compiler<'a> {
         rowid: Reg,
         first: Reg,
     ) {
-        self.scope = Some(Scope {
+        let columns = (0..table.columns.len()).map(ColumnRef::Stored);
+        let columns = columns.zip(first..);
+        let is_used = |(column, _): &(ColumnRef, Reg)| keys.iter().any(|key| key.column == *column);
+        let columns = columns.filter(is_used);
+        let columns = [(ColumnRef::Rowid, rowid)].into_iter().chain(columns);
+        self.read_columns(table, cursor, columns);
+    }
+
+    /// Reads columns of the current row. Each of them has its own register.
+    pub(super) fn read_columns(
+        &mut self,
+        table: &'a Table,
+        cursor: CursorId,
+        columns: impl Iterator<Item = (ColumnRef, Reg)>,
+    ) {
+        self.scopes = vec![Scope {
             table,
             name: &table.name,
             row: Row::Cursor(cursor),
-        });
-        self.column_into(ColumnRef::Rowid, rowid);
-        for column in 0..table.columns.len() {
-            let column_ref = ColumnRef::Stored(column);
-            if keys.iter().any(|key| key.column == column_ref) {
-                self.column_into(column_ref, first + column);
-            }
+            after: 0,
+        }];
+        for (column, dest) in columns {
+            self.target_column_into(column, dest);
         }
-        self.scope = None;
+        self.scopes.clear();
+    }
+
+    /// Reads a column of the only table that the statement uses now.
+    fn target_column_into(&mut self, column: ColumnRef, dest: Reg) {
+        self.column_into(TableColumn { table: 0, column }, dest);
     }
 
     /// Deletes the rows that fulfill the condition, and returns the cursor of the table.
@@ -378,10 +396,18 @@ impl<'a> Compiler<'a> {
     /// The first pass: collects the rowids of all rows that fulfill the condition.
     fn matching_rowids(&mut self, target: Target<'a>, filter: Option<&Expr>) -> Result<CursorId> {
         let list = self.open_list();
-        self.scope = Some(target.scope(Row::Nowhere));
-        let used = vec![ColumnRef::Rowid];
-        self.for_each_row(filter, used, Some(target.cursor), |compiler, _| {
-            compiler.column_into(ColumnRef::Rowid, target.rowid);
+        self.scopes = vec![target.scope(Row::Cursor(target.cursor))];
+        let mut conditions = Vec::new();
+        if let Some(filter) = filter {
+            split_conditions(filter, &mut conditions);
+        }
+        let rowid = TableColumn {
+            table: 0,
+            column: ColumnRef::Rowid,
+        };
+        let plan = self.plan(&conditions, &[rowid], &[])?;
+        self.for_each_row(plan, &conditions, |compiler, _| {
+            compiler.column_into(rowid, target.rowid);
             compiler.code.emit(Insn::Append {
                 cursor: list,
                 start: target.rowid,
@@ -605,10 +631,10 @@ impl<'a> Compiler<'a> {
 
     /// `CHECK`: only a false condition is an error, and NULL is not.
     fn check_conditions(&mut self, target: Target<'a>, skip: Label) -> Result<()> {
-        self.scope = Some(target.scope(Row::Registers {
+        self.scopes = vec![target.scope(Row::Registers {
             rowid: target.rowid,
             first: target.first,
-        }));
+        })];
         let checks = target.table.checks.iter();
         for check in checks.filter(|check| target.changes_any_in(check)) {
             let is_valid = self.code.label();
@@ -616,7 +642,7 @@ impl<'a> Compiler<'a> {
             self.reject(target, skip, format!("CHECK constraint failed: {check}"));
             self.code.place(is_valid);
         }
-        self.scope = None;
+        self.scopes.clear();
         Ok(())
     }
 

@@ -5,9 +5,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::fs::{self, OpenOptions, TryLockError};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -34,6 +36,9 @@ pub trait Disk: Debug {
 
     /// Opens a file, and creates it if it does not exist.
     fn create(&self, name: FileName) -> io::Result<Box<dyn File>>;
+
+    /// Creates an empty file that nobody else can find. It is gone as soon as it is closed.
+    fn create_temporary(&self) -> io::Result<Box<dyn File>>;
 }
 
 /// How many others can have a lock at the same time.
@@ -181,6 +186,31 @@ impl Disk for RealDisk {
             is_read_only: false,
         }))
     }
+
+    fn create_temporary(&self) -> io::Result<Box<dyn File>> {
+        let name = format!("literust-{:016x}.tmp", random());
+        let path = env::temp_dir().join(name);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        // The directory belongs to all users, but the rows do not.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path)?;
+        // An open file can lose its name, and we can still use it. So the operating system frees
+        // the space when we close the file, and even when the program crashes.
+        fs::remove_file(&path)?;
+        Ok(Box::new(RealFile {
+            file,
+            is_read_only: false,
+        }))
+    }
+}
+
+/// Returns a random number.
+///
+/// The standard library has no function for this, but it chooses random keys for its hashes.
+pub(crate) fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
 }
 
 #[derive(Debug)]
@@ -289,6 +319,11 @@ impl Disk for MemoryDisk {
     fn create(&self, name: FileName) -> io::Result<Box<dyn File>> {
         self.files.borrow_mut().entry(name).or_default();
         Ok(Box::new(self.file(name)))
+    }
+
+    fn create_temporary(&self) -> io::Result<Box<dyn File>> {
+        // The name does not matter, because the file is alone on its own disk.
+        Self::default().create(FileName::Database)
     }
 }
 

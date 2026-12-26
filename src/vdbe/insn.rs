@@ -2,17 +2,20 @@
 
 use std::rc::Rc;
 
+use super::aggregate::Aggregate;
 use super::function::Function;
 use super::operator::{Arithmetic, Comparison};
 use super::pattern::PatternKind;
 use crate::Value;
 use crate::format::page::PageNo;
+use crate::sorter::SortColumn;
 use crate::value::{Affinity, Collation, KeyOrder, StrictType};
 
 /// The number of a register. A register holds one value.
 pub type Reg = usize;
 
-/// The number of a cursor. A cursor stands on a row of a table or a list, or on an index entry.
+/// The number of a cursor. A cursor stands on a row of a table, of a list, or of a sorter, or on an
+/// index entry.
 pub type CursorId = usize;
 
 /// The place of an instruction in the program.
@@ -46,6 +49,23 @@ pub enum Insn {
     },
     /// Sorts a list of rowids.
     SortRowids { cursor: CursorId },
+    /// Opens a cursor for a sorter without rows. The first `Rewind` sorts all rows.
+    OpenSorter {
+        cursor: CursorId,
+        order: Rc<[SortColumn]>,
+        /// The registers of `LIMIT` and `OFFSET`, if the sorter can drop all rows after them.
+        limit: Option<Reg>,
+        offset: Option<Reg>,
+    },
+    /// Adds the values of `count` registers to a sorter. The place of the row depends on the
+    /// values of `key_count` other registers.
+    SorterInsert {
+        cursor: CursorId,
+        key: Reg,
+        key_count: usize,
+        start: Reg,
+        count: usize,
+    },
     /// Moves to the first row or entry, or jumps if there is none.
     Rewind { cursor: CursorId, if_empty: Address },
     /// Moves to the next row and jumps, or goes on if there are no more rows.
@@ -161,6 +181,24 @@ pub enum Insn {
         target: Address,
     },
 
+    /// Gives the values of a row to an aggregate function.
+    AggStep {
+        aggregate: &'static Aggregate,
+        /// The place where the function keeps what it knows.
+        accumulator: usize,
+        start: Reg,
+        count: usize,
+        collation: Collation,
+        /// Gets 1 if `min` or `max` has its result from this row now, and 0 if not.
+        improved: Option<Reg>,
+    },
+    /// Stores the result of an aggregate function, which then starts again without rows.
+    AggFinal {
+        aggregate: &'static Aggregate,
+        accumulator: usize,
+        dest: Reg,
+    },
+
     /// Stops with an error if the value is not an integer.
     MustBeInt { reg: Reg },
     /// If the number is positive, subtracts 1 and jumps. This is `OFFSET`.
@@ -214,6 +252,15 @@ pub enum Insn {
     },
     /// Adds an entry to an index. The last register has the rowid.
     IndexInsert { cursor: CursorId, entry: Vec<Reg> },
+    /// Builds an empty index from the rows of a sorter, which are its entries.
+    ///
+    /// The last part of their keys is the rowid.
+    FillIndex {
+        cursor: CursorId,
+        sorter: CursorId,
+        /// The error if two entries have the same values, for a `UNIQUE` index.
+        conflict: Option<String>,
+    },
     /// Deletes an entry from an index. It is an error if there is no such entry.
     IndexDelete { cursor: CursorId, entry: Vec<Reg> },
     /// Creates an empty tree, opens a cursor for it, and stores the number of its root page.
@@ -318,6 +365,31 @@ impl Insn {
                 format!("cursor {cursor} += {}", registers(*start, *count)),
             ),
             Self::SortRowids { cursor } => ("SortRowids", format!("cursor {cursor}")),
+            Self::OpenSorter {
+                cursor,
+                limit,
+                offset,
+                ..
+            } => {
+                let limit = limit.map_or(String::new(), |reg| format!(", limit r{reg}"));
+                let offset = offset.map_or(String::new(), |reg| format!(", offset r{reg}"));
+                let text = format!("cursor {cursor} = empty sorter{limit}{offset}");
+                ("OpenSorter", text)
+            }
+            Self::SorterInsert {
+                cursor,
+                key,
+                key_count,
+                start,
+                count,
+            } => (
+                "SorterInsert",
+                format!(
+                    "cursor {cursor} += {}, key {}",
+                    registers(*start, *count),
+                    registers(*key, *key_count)
+                ),
+            ),
             Self::Rewind { cursor, if_empty } => (
                 "Rewind",
                 format!("cursor {cursor} to the first row, if empty goto {if_empty}"),
@@ -454,6 +526,31 @@ impl Insn {
                 "JumpIfCompare",
                 format!("if {comparison}{} goto {target}", or_null(null)),
             ),
+            Self::AggStep {
+                aggregate,
+                accumulator,
+                start,
+                count,
+                improved,
+                ..
+            } => {
+                let args: Vec<String> = (*start..start + count).map(|r| format!("r{r}")).collect();
+                let improved = improved.map_or(String::new(), |reg| format!(", r{reg} = is new"));
+                let text = format!(
+                    "a{accumulator} += {}({}){improved}",
+                    aggregate.name,
+                    args.join(", ")
+                );
+                ("AggStep", text)
+            }
+            Self::AggFinal {
+                aggregate,
+                accumulator,
+                dest,
+            } => (
+                "AggFinal",
+                format!("r{dest} = {} of a{accumulator}", aggregate.name),
+            ),
             Self::MustBeInt { reg } => ("MustBeInt", format!("r{reg}")),
             Self::SkipRow { counter, target } => (
                 "SkipRow",
@@ -512,6 +609,10 @@ impl Insn {
             Self::IndexInsert { cursor, entry } => (
                 "IndexInsert",
                 format!("cursor {cursor} += {}", key_text(entry)),
+            ),
+            Self::FillIndex { cursor, sorter, .. } => (
+                "FillIndex",
+                format!("cursor {cursor} = all rows of cursor {sorter}"),
             ),
             Self::IndexDelete { cursor, entry } => (
                 "IndexDelete",

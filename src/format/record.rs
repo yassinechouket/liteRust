@@ -263,17 +263,24 @@ fn decode_integer(content: &[u8]) -> i64 {
 /// The database must use schema format 4, which SQLite has used by default since 2006.
 /// Older formats do not have the types [`SerialType::Zero`] and [`SerialType::One`].
 pub fn encode(values: &[Value]) -> Vec<u8> {
-    let types: Vec<SerialType> = values.iter().map(SerialType::of).collect();
-    let types_len = types.iter().map(|t| varint::len(t.code())).sum();
-    let body_len: usize = types.iter().map(|t| t.content_len()).sum();
+    let mut record = Vec::new();
+    encode_into(values, &mut record);
+    record
+}
+
+/// Adds the bytes of a record to `record`, which can already have something else in it.
+pub(crate) fn encode_into(values: &[Value], record: &mut Vec<u8>) {
+    let types = || values.iter().map(SerialType::of);
+    let types_len = types().map(|t| varint::len(t.code())).sum();
+    let body_len: usize = types().map(SerialType::content_len).sum();
     let header_len = header_len(types_len);
 
-    let mut record = Vec::with_capacity(header_len + body_len);
-    varint::write(header_len as u64, &mut record);
-    for serial_type in &types {
-        varint::write(serial_type.code(), &mut record);
+    record.reserve(header_len + body_len);
+    varint::write(header_len as u64, record);
+    for serial_type in types() {
+        varint::write(serial_type.code(), record);
     }
-    for (value, serial_type) in values.iter().zip(&types) {
+    for (value, serial_type) in values.iter().zip(types()) {
         match value {
             Value::Null => {}
             Value::Integer(n) => {
@@ -285,7 +292,6 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
             Value::Blob(bytes) => record.extend_from_slice(bytes),
         }
     }
-    record
 }
 
 /// Returns the header length for types that use `types_len` bytes.

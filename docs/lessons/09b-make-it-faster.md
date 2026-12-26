@@ -2,7 +2,7 @@
 
 After this lesson, you can find out why a program is slow, and prove that a change made it faster.
 
-This step adds nothing that a user can see. The same queries return the same rows in less time. It is an extra step between 9 and 10, because the [benchmarks](../BENCHMARKS.md) of step 9 showed that SQLite scans a table 6 times faster.
+This step adds nothing that a user can see. The same queries return the same rows in less time. It is an extra step between 9 and 10, because the [benchmark of step 9](../benchmarks/step-09-indexes.md) showed that SQLite scans a table 6 times faster.
 
 | File | Job |
 |------|-----|
@@ -156,7 +156,7 @@ The scan still allocated a new text for each name, and freed the old text in the
 | `CREATE INDEX` | 698 ms | 508 ms | 455 ms | 462 ms |
 | Find one name with an index | 123 µs | 122 µs | 124 µs | 124 µs |
 
-This is the median of 7 runs, and the four programs ran in turns. [BENCHMARKS.md](../BENCHMARKS.md#what-each-change-saved) has the ranges. The numbers are lower than in the first table, because this smaller program takes the fastest of several rounds and keeps one transaction open for the scans.
+This is the median of 7 runs, and the four programs ran in turns. The [benchmark page](../benchmarks/step-09b-performance.md#what-each-change-saved) has the ranges. The numbers are lower than in the first table, because this smaller program takes the fastest of several rounds and keeps one transaction open for the scans.
 
 The last row did not change at all. The next section explains why.
 
@@ -235,7 +235,7 @@ The tests of the earlier steps do most of the work, because no result may change
 	```console
 	git log --oneline step-09-indexes..step-09b-performance
 	git checkout COMMIT
-	cargo bench -- searches
+	cargo bench --bench indexes -- searches
 	```
 
 	<details><summary>Answer</summary>

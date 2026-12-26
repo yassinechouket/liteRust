@@ -38,6 +38,17 @@ pub struct Payload<'page> {
     pub first_overflow_page: Option<PageNo>,
 }
 
+impl<'a> Payload<'a> {
+    /// Returns a payload that has the whole record.
+    pub(crate) fn complete(record: &'a [u8]) -> Self {
+        Self {
+            record_len: record.len(),
+            local: record,
+            first_overflow_page: None,
+        }
+    }
+}
+
 impl<'page> Payload<'page> {
     /// Parses a record at the start of `bytes`. Also returns the bytes after it.
     fn parse(

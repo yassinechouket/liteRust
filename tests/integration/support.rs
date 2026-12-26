@@ -3,6 +3,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::thread;
+use std::time::Duration;
 
 use literust::format::page::PageNo;
 use literust::format::record;
@@ -71,7 +73,18 @@ impl TempDb {
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        fs::write(&self.0, bytes).unwrap();
+        /// `ERROR_USER_MAPPED_FILE`: Windows cannot cut a file that a program has mapped. Virus
+        /// scanners do that for a moment with new files.
+        const IS_MAPPED: i32 = 1224;
+        for _ in 0..100 {
+            match fs::write(&self.0, bytes) {
+                Err(err) if cfg!(windows) && err.raw_os_error() == Some(IS_MAPPED) => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => return result.unwrap(),
+            }
+        }
+        panic!("another program keeps {} open", self.0.display());
     }
 
     fn remove_files(&self) {
@@ -115,6 +128,8 @@ struct TestDiskState {
     /// Giving back a lock is an error. Closing the file still works.
     keeps_locks: Cell<bool>,
     cannot_open: Cell<bool>,
+    /// The number of operations on temporary files that still work before the disk fails.
+    temporary_left: Cell<Option<usize>>,
     /// Another connection runs this SQL just before somebody opens the file for the write lock.
     sql_before_lock: RefCell<Option<String>>,
     /// Somebody writes this file just before the next exclusive lock on the database.
@@ -195,6 +210,14 @@ impl TestDisk {
         *self.0.file_before_exclusive.borrow_mut() = Some((name, bytes));
     }
 
+    pub fn fail_after_temporary(&self, operations: Option<usize>) {
+        self.0.temporary_left.set(operations);
+    }
+
+    pub fn temporary_left(&self) -> Option<usize> {
+        self.0.temporary_left.get()
+    }
+
     pub fn fail_after_reads(&self, reads: Option<usize>) {
         self.0.reads_left.set(reads);
     }
@@ -226,6 +249,59 @@ impl Disk for TestDisk {
         }
         self.0.files.create(name)?;
         Ok(Box::new(self.file(name)))
+    }
+
+    fn create_temporary(&self) -> io::Result<Box<dyn File>> {
+        count_down(&self.0.temporary_left, io::ErrorKind::StorageFull)?;
+        Ok(Box::new(TemporaryFile {
+            disk: self.clone(),
+            file: self.0.files.create_temporary()?,
+        }))
+    }
+}
+
+/// A file for a sort that is too large for the memory.
+#[derive(Debug)]
+struct TemporaryFile {
+    disk: TestDisk,
+    file: Box<dyn File>,
+}
+
+impl TemporaryFile {
+    fn count_down(&self) -> io::Result<()> {
+        count_down(&self.disk.0.temporary_left, io::ErrorKind::StorageFull)
+    }
+}
+
+impl File for TemporaryFile {
+    fn size(&mut self) -> io::Result<u64> {
+        self.file.size()
+    }
+
+    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.count_down()?;
+        self.file.read_at(offset, bytes)
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.count_down()?;
+        self.file.write_at(offset, bytes)
+    }
+
+    fn set_size(&mut self, size: u64) -> io::Result<()> {
+        self.file.set_size(size)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        panic!("nobody needs a temporary file after a crash")
+    }
+
+    fn try_lock(&mut self, _: Lock) -> io::Result<bool> {
+        panic!("nobody else can open a temporary file")
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        panic!("nobody else can open a temporary file")
     }
 }
 
