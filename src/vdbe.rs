@@ -4,6 +4,7 @@
 //! values, cursors for tables, and one loop that runs one instruction after the other. It does
 //! not know SQL.
 
+mod current;
 mod function;
 mod insn;
 mod operator;
@@ -21,11 +22,13 @@ use std::mem;
 use std::rc::Rc;
 
 use crate::btree::{self, IndexPosition, Position};
+use crate::format::cell::Payload;
 use crate::format::page::PageNo;
 use crate::format::record;
 use crate::pager::{Pager, Snapshot};
-use crate::value::{Affinity, KeyOrder};
+use crate::value::{Affinity, KeyOrder, ValueRef};
 use crate::{Error, Result, Value};
+use current::CurrentRecord;
 
 /// The longest text or blob in bytes, as in SQLite.
 const MAX_LENGTH: usize = 1_000_000_000;
@@ -216,14 +219,12 @@ struct Machine {
 enum Cursor {
     Table {
         position: Position,
-        /// The decoded row. We decode it when a program reads its first column.
-        row: Option<Vec<Value>>,
+        record: CurrentRecord,
     },
     Index {
         position: IndexPosition,
         order: Rc<KeyOrder>,
-        /// The decoded entry, as for a table.
-        entry: Option<Vec<Value>>,
+        record: CurrentRecord,
     },
     List {
         rows: Vec<Vec<Value>>,
@@ -235,7 +236,7 @@ impl Cursor {
     fn table(root: PageNo) -> Self {
         Self::Table {
             position: Position::new(root),
-            row: None,
+            record: CurrentRecord::default(),
         }
     }
 
@@ -243,15 +244,15 @@ impl Cursor {
         Self::Index {
             position: IndexPosition::new(root),
             order: Rc::clone(order),
-            entry: None,
+            record: CurrentRecord::default(),
         }
     }
 
     /// Returns the place in the table, and forgets the row there because the place will change.
     fn position(&mut self) -> &mut Position {
         match self {
-            Self::Table { position, row } => {
-                *row = None;
+            Self::Table { position, record } => {
+                record.forget();
                 position
             }
             _ => panic!("this instruction needs a table"),
@@ -264,9 +265,9 @@ impl Cursor {
             Self::Index {
                 position,
                 order,
-                entry,
+                record,
             } => {
-                *entry = None;
+                record.forget();
                 (position, order)
             }
             _ => panic!("this instruction needs an index"),
@@ -315,20 +316,25 @@ impl Cursor {
         }
     }
 
-    /// Returns all values of the current row or entry.
-    fn values(&mut self, pager: &Pager) -> Result<&[Value]> {
-        Ok(match self {
-            Self::List { rows, current } => &rows[*current],
-            Self::Table { row: Some(row), .. } => row,
-            Self::Table { position, row } => {
-                let record = position.record(pager)?.ok_or(NO_ROW)?;
-                row.insert(record::decode(&record)?)
-            }
-            Self::Index { entry: Some(e), .. } => e,
+    /// Returns the current record of a table or of an index, and its place on the page.
+    fn record(&mut self) -> Result<(Payload<'_>, &mut CurrentRecord)> {
+        let (payload, record) = match self {
+            Self::Table { position, record } => (position.payload()?, record),
             Self::Index {
-                position, entry, ..
-            } => entry.insert(position.entry(pager)?.ok_or(NO_ROW)?),
-        })
+                position, record, ..
+            } => (position.payload()?, record),
+            Self::List { .. } => panic!("this instruction needs a tree"),
+        };
+        Ok((payload.ok_or(NO_ROW)?, record))
+    }
+
+    /// Returns one value of the current row or entry, or `None` if it has fewer values.
+    fn column(&mut self, pager: &Pager, column: usize) -> Result<Option<ValueRef<'_>>> {
+        if let Self::List { rows, current } = self {
+            return Ok(rows[*current].get(column).map(ValueRef::from));
+        }
+        let (payload, record) = self.record()?;
+        record.column(pager, &payload, column)
     }
 
     /// Returns the rowid of the current row, or the one at the end of an index entry.
@@ -336,23 +342,30 @@ impl Cursor {
         if let Self::Table { position, .. } = self {
             return position.rowid().ok_or(NO_ROW);
         }
-        match self.values(pager)?.last() {
-            Some(Value::Integer(rowid)) => Ok(*rowid),
-            _ => Err(Error::Corrupt("an index entry has no rowid")),
-        }
+        let (payload, record) = self.record()?;
+        record.rowid(pager, &payload)
     }
 
     /// Compares the current entry of an index with a key.
     fn compare(&mut self, pager: &Pager, key: &[Value]) -> Result<Ordering> {
-        self.values(pager)?;
         match self {
             Self::Index {
+                position,
                 order,
-                entry: Some(entry),
-                ..
-            } => Ok(order.compare(entry, key)),
+                record,
+            } => {
+                let payload = position.payload()?.ok_or(NO_ROW)?;
+                order.compare(record.values(pager, &payload)?, key)
+            }
             _ => panic!("this instruction needs an index"),
         }
+    }
+
+    /// Returns all values of the current entry of an index.
+    fn entry(&mut self, pager: &Pager) -> Result<Vec<Value>> {
+        let (payload, record) = self.record()?;
+        let values = record.values(pager, &payload)?;
+        values.map(|value| value.map(Value::from)).collect()
     }
 }
 
@@ -503,8 +516,8 @@ impl Machine {
                     default,
                     dest,
                 } => {
-                    let row = self.cursors[*cursor].values(access.pager())?;
-                    registers[*dest] = row.get(*column).unwrap_or(default).clone();
+                    let value = self.cursors[*cursor].column(access.pager(), *column)?;
+                    registers[*dest] = value.unwrap_or_else(|| default.into()).into();
                 }
                 Insn::Rowid { cursor, dest } => {
                     let rowid = self.cursors[*cursor].rowid(access.pager())?;
@@ -823,7 +836,7 @@ fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
                     *count += 1;
                 }
             }
-            previous = cursor.values(pager)?.to_vec();
+            previous = cursor.entry(pager)?;
             if previous.len() <= columns {
                 return Err(Error::Corrupt("an index entry has too few values"));
             }

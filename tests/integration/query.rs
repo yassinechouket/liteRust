@@ -844,6 +844,37 @@ fn explain_shows_the_program() {
     assert_eq!(rows.columns(), ["addr", "opcode", "operands"]);
 }
 
+/// A value is only decoded when the query needs it. SQLite gives back any bytes as a text.
+#[test]
+fn a_damaged_text_only_stops_queries_that_read_it() {
+    let (_db, mut ours, conn) = open_both(
+        "query_unread",
+        "CREATE TABLE t(a, bad, b, long);
+         INSERT INTO t VALUES (1, CAST(x'ff' AS TEXT), 'x', NULL),
+             (2, CAST(x'ff' AS TEXT), 'y', hex(zeroblob(9000)));
+         CREATE INDEX i ON t(b, bad);",
+    );
+    for sql in [
+        "SELECT a, b, long FROM t",
+        "SELECT rowid FROM t",
+        "SELECT a FROM t WHERE b = 'y'",
+        "SELECT a, b FROM t WHERE b > 'x'",
+        "SELECT length(long), b FROM t WHERE a = 2",
+    ] {
+        assert_same(&ours, &conn, sql);
+    }
+    for sql in [
+        "SELECT bad FROM t",
+        "SELECT * FROM t",
+        "SELECT a FROM t WHERE b = 'x' AND bad = 'z'",
+    ] {
+        assert!(error(&ours, sql).contains("not valid UTF-8"), "{sql}");
+    }
+    drop(conn);
+    let result = ours.execute("DELETE FROM t WHERE a = 1");
+    assert!(result.unwrap_err().to_string().contains("UTF-8"));
+}
+
 /// A row is ready before the machine looks at the next one.
 #[test]
 fn rows_come_one_at_a_time() {

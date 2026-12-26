@@ -429,27 +429,29 @@ fn an_index_never_brings_an_error() {
 /// A row and its entry in an index always change together. If one is missing, the file is damaged.
 #[test]
 fn a_change_notices_the_wrong_index() {
-    let mut pair = Pair::new("index_wrong");
-    pair.conn
-        .execute_batch(
-            "CREATE TABLE t(a); CREATE TABLE empty(a); INSERT INTO t VALUES (1), (2);
-            CREATE INDEX i ON t(a); CREATE INDEX j ON empty(a); PRAGMA writable_schema = ON;
-            UPDATE sqlite_schema SET rootpage =
-                (SELECT rootpage FROM sqlite_schema WHERE name = 'j') WHERE name = 'i';",
-        )
-        .unwrap();
-    pair.reload();
-    for sql in ["DELETE FROM t WHERE rowid = 1", "UPDATE t SET a = 3"] {
-        let error = pair.ours.execute(sql).unwrap_err();
-        assert!(matches!(error, Error::Corrupt(_)), "{sql}: {error}");
+    // The search ends on no entry, or on the entry of another row.
+    for (name, fill) in [
+        ("index_empty", ""),
+        ("index_wrong", "INSERT INTO other VALUES (8), (9);"),
+    ] {
+        let mut pair = Pair::new(name);
+        pair.conn
+            .execute_batch(&format!(
+                "CREATE TABLE t(a); CREATE TABLE other(a); INSERT INTO t VALUES (1), (2); {fill}
+                CREATE INDEX i ON t(a); CREATE INDEX j ON other(a); PRAGMA writable_schema = ON;
+                UPDATE sqlite_schema SET rootpage =
+                    (SELECT rootpage FROM sqlite_schema WHERE name = 'j') WHERE name = 'i';",
+            ))
+            .unwrap();
+        pair.reload();
+        for sql in ["DELETE FROM t WHERE rowid = 1", "UPDATE t SET a = 3"] {
+            let error = pair.ours.execute(sql).unwrap_err();
+            assert!(matches!(error, Error::Corrupt(_)), "{name}, {sql}: {error}");
+        }
+        // The failed statements changed nothing.
+        let rows = run(&pair.ours, "SELECT a FROM t WHERE a + 0 > 0").unwrap();
+        assert_eq!(rows.len(), 2, "{name}");
     }
-    // The failed statements changed nothing.
-    assert_eq!(
-        run(&pair.ours, "SELECT a FROM t WHERE a + 0 > 0")
-            .unwrap()
-            .len(),
-        2
-    );
 }
 
 #[test]
