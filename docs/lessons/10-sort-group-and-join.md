@@ -415,7 +415,7 @@ This part has no famous algorithm, but it took the most care. The same name can 
 
 ## How fast is it?
 
-The [benchmark of step 10](../benchmarks/step-10-sort-group-join.md) has all numbers, with SQLite next to them. The [overview](../benchmarks/README.md#progress) shows how each step changed the speed. The short version, for 50,000 people and 100,000 visits (the last two rows are from the overview):
+The [benchmark of step 10](../benchmarks/step-10-sort-group-join.md) has all numbers, with SQLite next to them. The [overview](../benchmarks/README.md#progress) shows how each step changed the speed. The short version, for 50,000 people and 100,000 visits:
 
 | Task | liteRust | SQLite |
 |---|---|---|

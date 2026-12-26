@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 10 are finished. SQL can join, group, and sort the rows of many tables, and a planner chooses the indexes and the order of the loops. A commit is safe against a crash.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 11 are finished. SQL can join, group, and sort the rows of many tables, and a planner chooses the indexes and the order of the loops. A commit is safe against a crash. A table scan can give the thread back while it waits for the disk.
 
 ## Layers
 
@@ -38,7 +38,7 @@ Each layer calls only the layer below it.
                |  read or write bytes at an offset
                v
   +-------------------------------------------------------+
-  |  io        disk file, memory file, faulty test file   |  steps 3, 8, 11
+  |  io        disk file, memory file, simulated disk     |  steps 3, 8, 11
   +-------------------------------------------------------+
 
      format    varint, record, header, page and cell layout  step 1, 2
@@ -55,7 +55,7 @@ A layer is useful when the layer above it can forget something.
 
 | Layer | The layer above can forget |
 |-------|----------------------------|
-| `io` | Which operating system runs, and whether the file is real |
+| `io` | Which operating system runs, and whether the file and the time are real |
 | `pager` | Where a page is now: in the cache, in the log, or in the database file |
 | `btree` | That pages exist. It sees sorted keys and rows |
 | `sorter` | Whether the rows fit into memory, and every rule about their order |
@@ -75,6 +75,21 @@ The B-tree has four parts of its own. `btree::write` changes rows, `btree::index
 The pager has four parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages. `pager::wal` finds the newest version of a page in the log, and adds new ones. `pager::transaction` decides who may read and write, and holds the locks. The layout of the log is in `format::wal`.
 
 The pager boundary matters most. In step 3, `commit` wrote changed pages into the database file. Since step 8, it writes them into the log. The B-tree code did not have to change for this.
+
+## Waiting for the disk
+
+A read can go on in the background. `File::start_read` returns a `Completion` at once, and `Disk::wait` waits until one more read is finished. The pager keeps a list of the running reads, so many queries can wait for the same page.
+
+The functions with `poll` in their name do not block. They return `Poll::Pending` if a page is missing, and the caller calls them again later:
+
+```text
+Rows::poll_next ──► Machine::run ──► Position::poll_advance ──► Pager::poll_page ──► File::start_read
+                                     CurrentRecord::poll_column
+```
+
+Each of them keeps its place between two calls. Everything else calls `Pager::wait_for`, which repeats a `poll` function and waits in between. So the ordinary iterator of `Rows` uses the same code.
+
+A file of the operating system still reads at once, so its queries never return `Pending`. `io::SimulatedDisk` reads in the background, with a clock that is only a number. The disk is also the source of all random numbers. So a simulation with the same seed always gives the same events. [Lesson 11](lessons/11-async-io-and-simulation.md) explains both.
 
 ## Files and locks
 
@@ -199,12 +214,13 @@ Use this table to compare each module with the original. The sizes are lines of 
 | `compile` | `core/translate/` | many files |
 | `compile::plan` | `core/translate/optimizer/` | many files |
 | `io` | `core/io/` | many files |
+| `io::SimulatedDisk` | `testing/simulator/`, `core/io/memory_yield.rs` | many files |
 | MVCC | `core/mvcc/` | many files |
 
 To check a size, clone Turso, check out that commit, and run `wc -l` on the file.
 
 ## Differences from Turso
 
-- **I/O.** In Turso, storage functions return `IOResult`, which is either `Done(value)` or `IO(completion)`. The caller waits and calls again, so each function must save its progress in a state machine. liteRust blocks until step 11, because the algorithms are easier to read that way.
+- **I/O.** In Turso, storage functions return `IOResult`, which is either `Done(value)` or `IO(completion)`. The caller waits and calls again, so each function must save its progress in a state machine. liteRust does this only for the scan of a table, with `Poll` from the standard library. Everything else blocks, because the algorithms are easier to read that way.
 - **Balancing.** Turso has a fast path, `balance_quick`, for rows appended at the end of a table. liteRust starts with the general algorithm only.
 - **Concurrency.** Turso shares the index of the log between its connections. In liteRust, each connection builds its own index from the log file, so many processes work without extra code. This is slower when the log is long.

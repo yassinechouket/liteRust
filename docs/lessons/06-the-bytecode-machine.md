@@ -80,22 +80,20 @@ Each instruction reads some registers and writes at most one. The loop is short:
 
 ```rust
 while let Some(insn) = self.program.code.get(self.next) {
-	self.next += 1;
 	let mut jump = None;
 	match insn {
 		Insn::Goto { target } => jump = Some(*target),
 		Insn::ResultRow { start, count } => {
-			return Ok(Some(registers[*start..start + count].to_vec()));
+			self.next += 1;
+			return Poll::Ready(Ok(Some(registers[*start..start + count].to_vec())));
 		}
 		Insn::Halt => break,
 	}
-	if let Some(address) = jump {
-		self.next = address;
-	}
+	self.next = jump.unwrap_or(self.next + 1);
 }
 ```
 
-(This shows 3 of the 57 instructions. Simple queries without an index need 26 of them, and steps 7, 9, and 10 add the others.)
+(This shows 3 of the 57 instructions. Simple queries without an index need 26 of them, and steps 7, 9, and 10 add the others. The `Poll` comes from [step 11](11-async-io-and-simulation.md). Until then, read `Poll::Ready(x)` as `x`.)
 
 Look at `ResultRow`. It just returns from the function. The next call continues at `self.next`, as if nothing had happened. So a query is a Rust `Iterator`, and `SELECT * FROM huge LIMIT 1` reads one row and not the whole table. In SQLite, the function with this job is `sqlite3_step`.
 

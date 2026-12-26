@@ -1,6 +1,6 @@
 # Benchmark of step 10. Sort, group, and join
 
-[All benchmarks](README.md) | Before: [step 9b, make it faster](step-09b-performance.md)
+[All benchmarks](README.md) | Before: [step 9b, make it faster](step-09b-performance.md) | Next: [step 11, async I/O](step-11-async-io.md)
 
 liteRust can now sort, group, and join. A sort by name takes about twice as long as in SQLite, and a big join takes about 10% longer. `CREATE INDEX` is now about 6 times faster than before, because it sorts first. A short search inside of a transaction needs 5 to 8 µs more than before, because the planner has more to think about.
 
@@ -89,7 +89,7 @@ Until now, `CREATE INDEX` put each name into the tree on its own, in the order o
 
 ## What got slower
 
-In the [progress table](README.md#progress), all short searches need a little more time than in step 9b. The ranges overlap, so I compared the two versions directly. A small extra program contains both of them. It runs 25 queries with one version, then the same 25 with the other one, and repeats this 600 times. The table shows the median for one query, with the middle half of the rounds in parentheses.
+When I made the [progress table](README.md#progress) for step 10, all short searches needed a little more time than in step 9b. The ranges overlapped, so I compared the two versions directly. A small extra program contains both of them. It runs 25 queries with one version, then the same 25 with the other one, and repeats this 600 times. The table shows the median for one query, with the middle half of the rounds in parentheses.
 
 | Search in 50,000 rows | Step 9b | Step 10 |
 |---|---|---|
