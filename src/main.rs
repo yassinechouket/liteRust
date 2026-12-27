@@ -310,6 +310,7 @@ fn describe_header(out: &mut impl Write, pager: &Pager, file_len: u64) -> io::Re
     let journal = match db.journal_mode {
         JournalMode::Rollback => "rollback journal",
         JournalMode::Wal => "write-ahead log",
+        JournalMode::Versions => "log of rows",
     };
     let encoding = match db.text_encoding {
         TextEncoding::Utf8 => "UTF-8",

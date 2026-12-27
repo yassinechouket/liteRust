@@ -15,6 +15,9 @@
 //! The first commit to a database with a rollback journal needs it too, because that commit
 //! creates the log. SQLite looks for a log only when it starts to read. A connection that is
 //! already reading would go on without the log, and one of the two changes would be lost.
+//!
+//! The connections of a version store share the lock on the `-shm` file for as long as they are
+//! open. This keeps all other writers out, and the store chooses the writer among them.
 
 use std::collections::HashMap;
 use std::mem;
@@ -40,8 +43,8 @@ pub(super) enum Access {
     None,
     /// We have a snapshot, and a shared lock on the database keeps it valid.
     Read,
-    /// We are also the only writer. This is the locked file.
-    Write(Box<dyn File>),
+    /// We are also the only writer. This is the locked file, if we need one.
+    Write(Option<Box<dyn File>>),
 }
 
 /// The parts of the database's state that are not in its pages.
@@ -64,6 +67,11 @@ impl<'a> Snapshot<'a> {
     /// Returns the pager that reads this state.
     pub fn pager(&self) -> &'a Pager {
         self.pager
+    }
+
+    /// Starts a transaction that stays at this state.
+    pub(crate) fn keep(self) {
+        self.pager.state.borrow_mut().in_transaction = true;
     }
 }
 
@@ -169,7 +177,7 @@ impl Pager {
                 Ok(())
             }
             Err(err) => {
-                let _ = lock.unlock(); // closing the file does the same
+                unlock(&mut lock);
                 if !had_snapshot {
                     state.release();
                 }
@@ -178,11 +186,48 @@ impl Pager {
         }
     }
 
+    /// Locks the `-shm` file, except if our version store has already done it.
+    fn lock_for_writing(&mut self) -> Result<Option<Box<dyn File>>> {
+        if self.state.get_mut().store_lock.is_some() {
+            return Ok(None);
+        }
+        self.lock_writers(Lock::Exclusive).map(Some)
+    }
+
+    /// Joins a version store, or changes the lock that keeps other writers out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Locked`] if another connection has a lock that forbids this one. After
+    /// an error, we have no lock.
+    pub(crate) fn lock_for_store(&mut self, lock: Lock) -> Result<()> {
+        self.unlock_for_store();
+        self.state.get_mut().store_lock = Some(self.lock_writers(lock)?);
+        Ok(())
+    }
+
+    /// Gives back the lock of [`lock_for_store`](Self::lock_for_store).
+    pub(crate) fn unlock_for_store(&mut self) {
+        unlock(&mut self.state.get_mut().store_lock);
+    }
+
+    /// Leaves the version store. After this, the files belong to the others, so there will be no
+    /// checkpoint when the pager closes.
+    pub(crate) fn leave_store(&mut self) {
+        self.unlock_for_store();
+        self.state.get_mut().has_committed = false;
+    }
+
+    /// Returns true if nobody can say whether the last transaction is saved.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.state.borrow().condition == Condition::Lost
+    }
+
     /// Locks the `-shm` file.
     ///
     /// SQLite has its own locks inside this file. On Windows, they exclude ours. On Unix, the
     /// two kinds do not see each other, but SQLite deletes the file when it is done.
-    fn lock_for_writing(&mut self) -> Result<Box<dyn File>> {
+    fn lock_writers(&mut self, kind: Lock) -> Result<Box<dyn File>> {
         let state = self.state.get_mut();
         if state.file.is_read_only() {
             return Err(Error::Unsupported(
@@ -190,7 +235,7 @@ impl Pager {
             ));
         }
         let mut lock = state.disk.create(FileName::Lock)?;
-        if !lock.try_lock(Lock::Exclusive)? {
+        if !lock.try_lock(kind)? {
             return Err(Error::Locked);
         }
         if lock.size()? > 0 {
@@ -248,8 +293,10 @@ impl Pager {
         header.change_counter = header.change_counter.wrapping_add(1);
         header.page_count = Some(page_count);
         header.sqlite_version = header::SQLITE_VERSION;
-        // SQLite then looks for the log, and also uses it for its own changes.
-        header.journal_mode = JournalMode::Wal;
+        if header.journal_mode == JournalMode::Rollback {
+            // SQLite then looks for the log, and also uses it for its own changes.
+            header.journal_mode = JournalMode::Wal;
+        }
         header.write(self.change_page(PageNo::FIRST)?);
 
         let state = self.state.get_mut();
@@ -333,7 +380,7 @@ impl Pager {
             Ok(mark)
         });
         state.release();
-        let _ = lock.unlock();
+        unlock(&mut lock);
         self.set_mark(result?);
         Ok(true)
     }
@@ -365,15 +412,19 @@ impl Drop for Pager {
 impl State {
     pub(super) fn check_usable(&self) -> Result<()> {
         if self.condition == Condition::Lost {
-            let message = "an earlier error means that the database must be opened again";
-            return Err(Error::Invalid(message.to_owned()));
+            return Err(Error::must_open_again());
         }
         Ok(())
     }
 
     /// Like [`refresh`](Self::refresh), but an unfinished transaction of SQLite is an error.
+    ///
+    /// The same is true for a version store of others, because it has rows that we cannot see.
     fn refresh_for_use(&mut self) -> Result<Mark> {
         let mark = self.refresh()?;
+        if mark.header.journal_mode == JournalMode::Versions && self.store_lock.is_none() {
+            return Err(Error::Locked);
+        }
         if self.condition == Condition::HotJournal {
             return Err(Error::Unsupported(
                 "the -journal file shows an unfinished transaction, which we cannot undo",
@@ -535,7 +586,7 @@ impl State {
         // The next snapshot can have newer versions of these pages.
         self.reads.clear();
         if let Access::Write(mut lock) = mem::replace(&mut self.access, Access::None) {
-            let _ = lock.unlock();
+            unlock(&mut lock);
         }
         if self.file.unlock().is_err() {
             match self.disk.open(FileName::Database) {
@@ -543,6 +594,13 @@ impl State {
                 _ => self.condition = Condition::Lost,
             }
         }
+    }
+}
+
+/// Gives a lock back. After an error, closing the file does the same.
+fn unlock(lock: &mut Option<Box<dyn File>>) {
+    if let Some(mut file) = lock.take() {
+        let _ = file.unlock();
     }
 }
 

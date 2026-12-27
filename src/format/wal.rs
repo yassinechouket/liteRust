@@ -56,11 +56,11 @@ impl Checksum {
         Self(read_u32(&bytes, 0), read_u32(&bytes, 4))
     }
 
-    fn read(bytes: &[u8], at: usize) -> Self {
+    pub(crate) fn read(bytes: &[u8], at: usize) -> Self {
         Self(read_u32(bytes, at), read_u32(bytes, at + 4))
     }
 
-    fn write(self, bytes: &mut [u8]) {
+    pub(crate) fn write(self, bytes: &mut [u8]) {
         bytes[..4].copy_from_slice(&self.0.to_be_bytes());
         bytes[4..8].copy_from_slice(&self.1.to_be_bytes());
     }

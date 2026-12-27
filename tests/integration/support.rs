@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -88,7 +89,7 @@ impl TempDb {
     }
 
     fn remove_files(&self) {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
+        for suffix in ["", "-wal", "-log", "-shm", "-journal"] {
             let mut path = self.0.clone().into_os_string();
             path.push(suffix);
             // Most of these files do not exist.
@@ -136,6 +137,16 @@ struct TestDiskState {
     sql_before_lock: RefCell<Option<String>>,
     /// Somebody writes this file just before the next exclusive lock on the database.
     file_before_exclusive: RefCell<Option<(FileName, Vec<u8>)>>,
+    before_lock: RefCell<Option<(FileName, Lock, Story)>>,
+}
+
+/// Something that happens in the middle of somebody else's work.
+struct Story(Box<dyn FnOnce()>);
+
+impl fmt::Debug for Story {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Story")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +161,14 @@ impl TestDisk {
         let disk = Self::default();
         disk.0.files.write(FileName::Database, bytes);
         disk
+    }
+
+    /// Uses the files of another disk, and changes them.
+    pub fn with_files(files: MemoryDisk) -> Self {
+        Self(Rc::new(TestDiskState {
+            files,
+            ..TestDiskState::default()
+        }))
     }
 
     /// Returns the database file.
@@ -210,6 +229,11 @@ impl TestDisk {
     /// Lets SQLite change a file when we have given back one lock and do not have the next one.
     pub fn write_before_exclusive_lock(&self, name: FileName, bytes: Vec<u8>) {
         *self.0.file_before_exclusive.borrow_mut() = Some((name, bytes));
+    }
+
+    /// Runs `story` just before somebody tries to lock this file in this way.
+    pub fn run_before_lock(&self, name: FileName, lock: Lock, story: impl FnOnce() + 'static) {
+        *self.0.before_lock.borrow_mut() = Some((name, lock, Story(Box::new(story))));
     }
 
     pub fn fail_after_temporary(&self, operations: Option<usize>) {
@@ -392,6 +416,11 @@ impl File for TestFile {
             && let Some((name, bytes)) = self.disk.0.file_before_exclusive.borrow_mut().take()
         {
             self.disk.0.files.write(name, bytes);
+        }
+        let is_now = |(name, wanted, _): &mut (_, _, _)| (*name, *wanted) == (self.name, lock);
+        let story = self.disk.0.before_lock.borrow_mut().take_if(is_now);
+        if let Some((.., Story(story))) = story {
+            story();
         }
         self.file.try_lock(lock)
     }

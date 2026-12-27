@@ -39,7 +39,7 @@ fn write_copy(disk: &MemoryDisk, db: &TempDb) {
 
 /// How much of the changes since the last sync is on the disk after a power failure.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Unsynced {
+pub enum Unsynced {
     /// All of them. This is also what the end of the program does.
     All,
     None,
@@ -47,7 +47,7 @@ enum Unsynced {
     Some,
 }
 
-/// Returns the disk after a failure that comes after the first `count` operations.
+/// Returns the disk after a failure that comes after these operations.
 fn crash(
     start: &[u8],
     operations: &[(FileName, Operation)],
@@ -55,6 +55,17 @@ fn crash(
     rng: &mut Rng,
 ) -> MemoryDisk {
     let disk = MemoryDisk::with_database(start.to_vec());
+    apply(&disk, operations, unsynced, rng);
+    disk
+}
+
+/// Repeats operations on another disk, up to the moment of a power failure.
+pub fn apply(
+    disk: &MemoryDisk,
+    operations: &[(FileName, Operation)],
+    unsynced: Unsynced,
+    rng: &mut Rng,
+) {
     let mut last_sync = BTreeMap::new();
     for (i, (name, operation)) in operations.iter().enumerate() {
         if *operation == Operation::Sync {
@@ -92,7 +103,6 @@ fn crash(
             Operation::Sync => {}
         }
     }
-    disk
 }
 
 /// The goal of step 8. The disk stops after every operation of a long script.

@@ -1,19 +1,20 @@
 //! A database file, seen as a set of named tables.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::btree::{IndexCursor, TableCursor};
 use crate::compile::compile;
-use crate::format::header::{MAX_SCHEMA_FORMAT, TextEncoding};
-use crate::format::page::{PageHeader, PageNo};
-use crate::format::record;
+use crate::format::header::{JournalMode, TextEncoding};
+use crate::format::page::PageNo;
+use crate::mvcc::{self, Connection, VersionStore};
 use crate::pager::{CacheStats, Pager};
 use crate::schema::{
-    OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, STATISTICS_TABLE, Schema, SchemaObject, Statistics,
+    OLD_SCHEMA_TABLE, ObjectKind, SCHEMA_TABLE, Schema, SchemaObject, open_table, read_objects,
 };
 use crate::sql;
 use crate::sql::ast::{Statement, TransactionMode};
-use crate::vdbe::{self, Rows};
+use crate::vdbe::{self, Reader, Rows, Undo};
 use crate::{Error, Result};
 
 /// An open database.
@@ -33,10 +34,15 @@ use crate::{Error, Result};
 #[derive(Debug)]
 pub struct Database {
     pager: Pager,
+    /// The connection to a version store, if many transactions can write at the same time.
+    connection: Option<Connection>,
 }
 
 impl Database {
     /// Opens a database file. Without the permission to write, you can still read it.
+    ///
+    /// The only exception is a database after a crash with a [`VersionStore`]. Its newest rows are
+    /// not in the file yet, and somebody with the permission must open it first.
     ///
     /// # Errors
     ///
@@ -52,11 +58,52 @@ impl Database {
     ///
     /// Returns the same errors as [`open`](Self::open).
     pub fn new(pager: Pager) -> Result<Self> {
-        if pager.header().text_encoding != TextEncoding::Utf8 {
-            return Err(Error::Unsupported("the database stores text as UTF-16"));
+        let mut pager = check_encoding(pager)?;
+        if pager.header().journal_mode == JournalMode::Versions {
+            mvcc::recover(&mut pager)?;
         }
         drop(pager.snapshot()?); // this finds an unfinished transaction
-        Ok(Self { pager })
+        Ok(Self {
+            pager,
+            connection: None,
+        })
+    }
+
+    /// Opens a database file whose transactions share a [`VersionStore`].
+    ///
+    /// Many of them can then change rows at the same time, if they start with
+    /// `BEGIN CONCURRENT`. A statement outside of a transaction does this too.
+    ///
+    /// `BEGIN` without this word starts a transaction that does not use the store. It can also
+    /// change tables and indexes, but nobody else can commit before it ends.
+    ///
+    /// Each thread needs its own connection. SQLite cannot open the file until the last one is
+    /// closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Locked`] if somebody writes to the database without this store, or while
+    /// a transaction that has started with a plain `BEGIN` is running. The other errors are those
+    /// of [`open`](Self::open).
+    pub fn open_shared(path: impl AsRef<Path>, store: &Arc<VersionStore>) -> Result<Self> {
+        Self::join(store, || Pager::open(path.as_ref()))
+    }
+
+    /// The same as [`open_shared`](Self::open_shared) for the pages of a pager.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`open_shared`](Self::open_shared).
+    pub fn with_store(pager: Pager, store: &Arc<VersionStore>) -> Result<Self> {
+        Self::join(store, || Ok(pager))
+    }
+
+    fn join(store: &Arc<VersionStore>, open: impl FnOnce() -> Result<Pager>) -> Result<Self> {
+        let (pager, connection) = Connection::join(store, || check_encoding(open()?))?;
+        Ok(Self {
+            pager,
+            connection: Some(connection),
+        })
     }
 
     /// Starts a query. The rows come one at a time, while the program runs.
@@ -95,10 +142,20 @@ impl Database {
             let message = "this statement changes the database, so it needs `execute`";
             return Err(Error::Invalid(message.to_owned()));
         }
+        let (reader, snapshot) = match &self.connection {
+            Some(connection) if !self.pager.in_transaction() => {
+                let (transaction, snapshot) = connection.begin_query(&self.pager)?;
+                (Reader::Owned(transaction), snapshot)
+            }
+            connection => {
+                let transaction = connection.as_ref().and_then(Connection::transaction);
+                let reader = transaction.map_or(Reader::None, Reader::Shared);
+                (reader, self.pager.snapshot()?)
+            }
+        };
         // The program is only right for the schema of the same state.
-        let snapshot = self.pager.snapshot()?;
-        let program = compile(statement, &self.full_schema()?)?;
-        Ok(Rows::new(snapshot, program))
+        let program = compile(statement, &Schema::read(&self.pager)?)?;
+        Ok(Rows::new(snapshot, reader, program))
     }
 
     /// Waits until the disk has finished one more read.
@@ -156,31 +213,58 @@ impl Database {
                 let message = format!("cannot {action} - no transaction is active");
                 return Err(Error::Invalid(message));
             }
-            Statement::Commit => {
-                let result = self.pager.commit().map(|()| 0);
-                // If somebody is only in the way, the same COMMIT can work later.
-                if !matches!(result, Ok(_) | Err(Error::Locked)) {
-                    self.pager.rollback();
-                }
-                return result;
-            }
-            Statement::Rollback => self.pager.rollback(),
+            Statement::Commit => self.commit()?,
+            Statement::Rollback => self.rollback(),
             _ if statement.is_query() => {
                 for row in self.run(statement)? {
                     row?; // nobody wants the rows
                 }
+            }
+            _ if self.connection.is_some() && !self.pager.in_transaction() => {
+                return self.change_alone(statement);
             }
             _ => return self.change_rows(statement),
         }
         Ok(0)
     }
 
-    fn begin(&mut self, mode: TransactionMode) -> Result<()> {
-        // With a log, readers never wait for a writer. So `EXCLUSIVE` has nothing to add.
-        if mode != TransactionMode::Deferred {
-            self.pager.begin_write()?;
+    fn commit(&mut self) -> Result<()> {
+        let result = match &mut self.connection {
+            Some(connection) => connection.commit(&mut self.pager),
+            None => self.pager.commit(),
+        };
+        // If somebody is only in the way, the same COMMIT can work later.
+        if !matches!(result, Ok(()) | Err(Error::Locked)) {
+            self.rollback();
         }
-        if self.pager.in_transaction() {
+        result
+    }
+
+    fn rollback(&mut self) {
+        match &mut self.connection {
+            Some(connection) => connection.rollback(&mut self.pager),
+            None => self.pager.rollback(),
+        }
+    }
+
+    fn begin(&mut self, mode: TransactionMode) -> Result<()> {
+        let is_nested = self.pager.in_transaction();
+        match &mut self.connection {
+            Some(connection) if !is_nested => {
+                return match mode {
+                    TransactionMode::Concurrent => connection.begin_concurrent(&self.pager),
+                    _ => connection.begin_exclusive(&mut self.pager),
+                };
+            }
+            None if mode == TransactionMode::Concurrent => {
+                let message = "BEGIN CONCURRENT needs a database with a version store";
+                return Err(Error::Invalid(message.to_owned()));
+            }
+            // With a log, readers never wait for a writer. So `EXCLUSIVE` has nothing to add.
+            None if mode != TransactionMode::Deferred => self.pager.begin_write()?,
+            _ => {}
+        }
+        if is_nested {
             let message = "cannot start a transaction within a transaction";
             return Err(Error::Invalid(message.to_owned()));
         }
@@ -188,8 +272,50 @@ impl Database {
         Ok(())
     }
 
+    /// Runs a statement in its own transaction of the version store.
+    fn change_alone(&mut self, statement: &Statement) -> Result<u64> {
+        let mode = if statement.changes_rows() {
+            TransactionMode::Concurrent
+        } else {
+            TransactionMode::Immediate
+        };
+        loop {
+            self.begin(mode)?;
+            let result = self.change_rows(statement);
+            // After an error, only the rows that `OR FAIL` keeps are still there.
+            let committed = if self.pager.in_transaction() {
+                self.commit()
+            } else {
+                Ok(())
+            };
+            match committed {
+                // Nobody has seen a result yet, so the statement can start again.
+                Err(Error::Conflict) => {}
+                Err(error) => {
+                    self.rollback();
+                    return Err(error);
+                }
+                Ok(()) => return result,
+            }
+        }
+    }
+
     fn change_rows(&mut self, statement: &Statement) -> Result<u64> {
-        let prepare = |db: &Self| compile(statement, &db.full_schema()?);
+        let transaction = self.connection.as_mut();
+        if let Some(transaction) = transaction.and_then(Connection::transaction_mut) {
+            if !statement.changes_rows() {
+                let message = "changing the schema inside BEGIN CONCURRENT";
+                return Err(Error::Unsupported(message));
+            }
+            let program = compile(statement, &Schema::read(&self.pager)?)?;
+            let (result, undo) = vdbe::execute_concurrent(program, &self.pager, transaction);
+            if result.is_err() && undo == Undo::Transaction {
+                self.rollback();
+            }
+            return result;
+        }
+
+        let prepare = |db: &Self| compile(statement, &Schema::read(&db.pager)?);
         let had_snapshot = self.pager.has_snapshot();
         let result = prepare(self);
         if !had_snapshot {
@@ -210,7 +336,11 @@ impl Database {
                 })?;
             }
         }
-        vdbe::execute(program, &mut self.pager)
+        let result = vdbe::execute(program, &mut self.pager);
+        if !self.pager.in_transaction() && self.connection.is_some() {
+            self.rollback(); // `OR ROLLBACK` has ended the transaction, and the store must know
+        }
+        result
     }
 
     /// Moves all changes from the `-wal` file into the database file.
@@ -218,42 +348,17 @@ impl Database {
     /// This also happens on its own when the log is large, and when the database closes.
     /// Returns false if another connection uses the database, because then it is not possible.
     pub fn checkpoint(&mut self) -> Result<bool> {
-        self.pager.checkpoint()
+        match &mut self.connection {
+            Some(connection) if !self.pager.in_transaction() => {
+                connection.checkpoint(&mut self.pager)
+            }
+            _ => self.pager.checkpoint(),
+        }
     }
 
     /// Reads the list of tables, indexes, views, and triggers.
     pub fn schema(&self) -> Result<Vec<SchemaObject>> {
-        let mut objects = Vec::new();
-        let mut cursor = TableCursor::with_snapshot(self.pager.snapshot()?, PageNo::FIRST);
-        cursor.first()?;
-        while let Some(record) = cursor.record()? {
-            objects.push(SchemaObject::from_row(record::decode(&record)?)?);
-            cursor.advance()?;
-        }
-        Ok(objects)
-    }
-
-    /// Reads the schema, and what `ANALYZE` has counted.
-    fn full_schema(&self) -> Result<Schema> {
-        let _snapshot = self.pager.snapshot()?;
-        let objects = self.schema()?;
-        let mut statistics = Vec::new();
-        let is_statistics = |object: &&SchemaObject| {
-            object.kind == ObjectKind::Table && object.name.eq_ignore_ascii_case(STATISTICS_TABLE)
-        };
-        if let Some(object) = objects.iter().find(is_statistics) {
-            let mut cursor = self.rows(object)?;
-            cursor.first()?;
-            while let Some(record) = cursor.record()? {
-                statistics.extend(Statistics::from_row(record::decode(&record)?));
-                cursor.advance()?;
-            }
-        }
-        Ok(Schema {
-            objects,
-            statistics,
-            has_descending: self.pager.header().schema_format >= MAX_SCHEMA_FORMAT,
-        })
+        read_objects(&self.pager)
     }
 
     /// Finds an index by its name and returns a cursor over its entries.
@@ -262,6 +367,7 @@ impl Database {
     ///
     /// Returns [`Error::Invalid`] if the database has no index with this name.
     pub fn index(&self, name: &str) -> Result<IndexCursor<'_>> {
+        self.check_has_no_store()?;
         let snapshot = self.pager.snapshot()?;
         let is_index = |object: &SchemaObject| {
             object.kind == ObjectKind::Index && object.name.eq_ignore_ascii_case(name)
@@ -286,6 +392,7 @@ impl Database {
     /// Returns [`Error::NoSuchTable`] if the name is unknown, and otherwise the
     /// errors of [`rows`](Self::rows).
     pub fn table(&self, name: &str) -> Result<TableCursor<'_>> {
+        self.check_has_no_store()?;
         let is_name = |known: &str| known.eq_ignore_ascii_case(name);
         let snapshot = self.pager.snapshot()?;
         if is_name(SCHEMA_TABLE) || is_name(OLD_SCHEMA_TABLE) {
@@ -311,16 +418,32 @@ impl Database {
     ///
     /// Returns [`Error::Unsupported`] if the rows are not in a table B-tree.
     pub fn rows(&self, object: &SchemaObject) -> Result<TableCursor<'_>> {
-        let root = match (object.kind, object.root) {
-            (ObjectKind::Table, Some(root)) => root,
-            (ObjectKind::Table, None) => return Err(Error::Unsupported("the table is virtual")),
-            _ => return Err(Error::Unsupported("only tables store rows of their own")),
-        };
-        let snapshot = self.pager.snapshot()?;
-        let header = PageHeader::parse(root, &self.pager.read_page(root)?)?;
-        if !header.kind.is_table() {
-            return Err(Error::Unsupported("the table is WITHOUT ROWID"));
-        }
-        Ok(TableCursor::with_snapshot(snapshot, root))
+        self.check_has_no_store()?;
+        open_table(&self.pager, object)
     }
+
+    /// These cursors only see the B-trees, and a store has newer rows.
+    fn check_has_no_store(&self) -> Result<()> {
+        if self.connection.is_some() {
+            return Err(Error::Unsupported(
+                "a cursor on a database with a version store",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.leave(&mut self.pager);
+        }
+    }
+}
+
+fn check_encoding(pager: Pager) -> Result<Pager> {
+    if pager.header().text_encoding != TextEncoding::Utf8 {
+        return Err(Error::Unsupported("the database stores text as UTF-16"));
+    }
+    Ok(pager)
 }

@@ -16,6 +16,7 @@ mod table;
 
 use builder::Builder;
 use index::Index;
+pub(crate) use index::key_order;
 use table::{ColumnRef, Table};
 
 use crate::schema::Schema;

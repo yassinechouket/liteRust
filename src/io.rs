@@ -31,6 +31,8 @@ pub enum FileName {
     Database,
     /// The write-ahead log, which ends in `-wal`.
     Log,
+    /// The log of rows that belongs to a [`VersionStore`](crate::VersionStore). It ends in `-log`.
+    RowLog,
     /// The rollback journal of SQLite, which ends in `-journal`. We only look at it.
     Journal,
     /// The file that a writer locks. It ends in `-shm`, which is also where SQLite puts locks.
@@ -218,6 +220,7 @@ impl RealDisk {
         path.push(match name {
             FileName::Database => "",
             FileName::Log => "-wal",
+            FileName::RowLog => "-log",
             FileName::Journal => "-journal",
             FileName::Lock => "-shm",
         });

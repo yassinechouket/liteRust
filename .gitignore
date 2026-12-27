@@ -2,4 +2,5 @@
 *.db
 *.db-wal
 *.db-shm
+*.db-log
 __pycache__/

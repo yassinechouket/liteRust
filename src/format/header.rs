@@ -63,7 +63,17 @@ pub enum JournalMode {
     Rollback,
     /// Changes go into a write-ahead log, and the database keeps the old pages.
     Wal,
+    /// Changes go into a log of rows, because many transactions write at the same time.
+    ///
+    /// SQLite does not know this log, and would show old rows. The number for this mode makes it
+    /// refuse the file. See [`VersionStore`](crate::VersionStore).
+    Versions,
 }
+
+/// The number for [`JournalMode::Versions`]. SQLite only reads files with numbers up to 2.
+///
+/// Turso uses 255 for the same purpose. Its log has another format, so we need another number.
+const VERSIONS: u8 = 254;
 
 /// How text is stored in the whole file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +161,7 @@ impl DatabaseHeader {
         let version = match self.journal_mode {
             JournalMode::Rollback => 1,
             JournalMode::Wal => 2,
+            JournalMode::Versions => VERSIONS,
         };
         let text_encoding = match self.text_encoding {
             TextEncoding::Utf8 => 1,
@@ -193,6 +204,7 @@ impl DatabaseHeader {
         let journal_mode = match bytes[19] {
             0 | 1 => JournalMode::Rollback,
             2 => JournalMode::Wal,
+            VERSIONS => JournalMode::Versions,
             _ => return Err(Error::NotADatabase("a newer format that we cannot read")),
         };
         let reserved_space = bytes[20];
@@ -231,7 +243,7 @@ impl DatabaseHeader {
         Ok(Self {
             page_size,
             journal_mode,
-            read_only: bytes[18] > 2,
+            read_only: bytes[18] > 2 && bytes[18] != VERSIONS,
             reserved_space,
             change_counter,
             page_count: page_count_is_fresh.then_some(page_count),

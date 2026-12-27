@@ -109,6 +109,18 @@ impl Index {
     }
 }
 
+/// Returns the order of the entries in the tree at `root`, or `None` if it is a table.
+pub(crate) fn key_order(schema: &Schema, root: PageNo) -> Result<Option<Rc<KeyOrder>>> {
+    let mut objects = schema.objects.iter();
+    let object = objects.find(|object| object.root == Some(root));
+    let object = object.ok_or(Error::Corrupt("a change belongs to no table"))?;
+    if object.kind == ObjectKind::Table {
+        return Ok(None);
+    }
+    let table = Table::without_indexes(schema, &object.table_name)?;
+    Ok(Some(Index::new(schema, object, &table)?.order()))
+}
+
 pub(super) fn order_of(columns: &[IndexColumn]) -> Rc<KeyOrder> {
     Rc::new(KeyOrder {
         columns: columns.iter().map(IndexColumn::order).collect(),

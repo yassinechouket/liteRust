@@ -57,6 +57,11 @@ impl Statement {
     pub fn is_query(&self) -> bool {
         matches!(self, Self::Select(_) | Self::Explain { .. })
     }
+
+    /// Returns true if the statement changes the rows of one table, and not the schema.
+    pub(crate) fn changes_rows(&self) -> bool {
+        matches!(self, Self::Insert(_) | Self::Update(_) | Self::Delete(_))
+    }
 }
 
 /// What `EXPLAIN` shows.

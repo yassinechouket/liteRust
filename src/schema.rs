@@ -1,6 +1,10 @@
 //! The `sqlite_schema` table, which lists everything in the database.
 
-use crate::format::page::PageNo;
+use crate::btree::TableCursor;
+use crate::format::header::MAX_SCHEMA_FORMAT;
+use crate::format::page::{PageHeader, PageNo};
+use crate::format::record;
+use crate::pager::Pager;
 use crate::{Error, Result, Value};
 
 /// The name of the table that holds the schema. Its tree always starts at page 1.
@@ -22,6 +26,61 @@ pub(crate) struct Schema {
     pub(crate) statistics: Vec<Statistics>,
     /// False if the file is so old that `DESC` in an index has no meaning.
     pub(crate) has_descending: bool,
+}
+
+impl Schema {
+    /// Reads the schema, and what `ANALYZE` has counted.
+    pub(crate) fn read(pager: &Pager) -> Result<Self> {
+        let _snapshot = pager.snapshot()?;
+        let objects = read_objects(pager)?;
+        let mut statistics = Vec::new();
+        let is_statistics = |object: &&SchemaObject| {
+            object.kind == ObjectKind::Table && object.name.eq_ignore_ascii_case(STATISTICS_TABLE)
+        };
+        if let Some(object) = objects.iter().find(is_statistics) {
+            let mut cursor = open_table(pager, object)?;
+            cursor.first()?;
+            while let Some(record) = cursor.record()? {
+                statistics.extend(Statistics::from_row(record::decode(&record)?));
+                cursor.advance()?;
+            }
+        }
+        Ok(Self {
+            objects,
+            statistics,
+            has_descending: pager.header().schema_format >= MAX_SCHEMA_FORMAT,
+        })
+    }
+}
+
+/// Reads the rows of `sqlite_schema`.
+pub(crate) fn read_objects(pager: &Pager) -> Result<Vec<SchemaObject>> {
+    let mut objects = Vec::new();
+    let mut cursor = TableCursor::with_snapshot(pager.snapshot()?, PageNo::FIRST);
+    cursor.first()?;
+    while let Some(record) = cursor.record()? {
+        objects.push(SchemaObject::from_row(record::decode(&record)?)?);
+        cursor.advance()?;
+    }
+    Ok(objects)
+}
+
+/// Returns a cursor over the rows of a table.
+pub(crate) fn open_table<'db>(
+    pager: &'db Pager,
+    object: &SchemaObject,
+) -> Result<TableCursor<'db>> {
+    let root = match (object.kind, object.root) {
+        (ObjectKind::Table, Some(root)) => root,
+        (ObjectKind::Table, None) => return Err(Error::Unsupported("the table is virtual")),
+        _ => return Err(Error::Unsupported("only tables store rows of their own")),
+    };
+    let snapshot = pager.snapshot()?;
+    let header = PageHeader::parse(root, &pager.read_page(root)?)?;
+    if !header.kind.is_table() {
+        return Err(Error::Unsupported("the table is WITHOUT ROWID"));
+    }
+    Ok(TableCursor::with_snapshot(snapshot, root))
 }
 
 /// One row of `sqlite_stat1`.

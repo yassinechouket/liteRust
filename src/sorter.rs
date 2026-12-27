@@ -17,7 +17,7 @@
 mod key;
 mod merge;
 
-pub(crate) use key::NUMBER_LEN;
+pub(crate) use key::{NUMBER_LEN, encode as encode_key};
 
 use std::rc::Rc;
 

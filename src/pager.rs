@@ -73,6 +73,10 @@ struct State {
     access: Access,
     /// How many [`Snapshot`]s exist.
     readers: usize,
+    /// The locked `-shm` file, if this connection belongs to a version store.
+    ///
+    /// The store then decides who may write, and no other program can.
+    store_lock: Option<Box<dyn File>>,
     /// True between `BEGIN` and `COMMIT`.
     in_transaction: bool,
     /// The state after the last commit, or `None` for a new database.
@@ -173,6 +177,7 @@ impl Pager {
                 stats: CacheStats::default(),
                 access: Access::None,
                 readers: 0,
+                store_lock: None,
                 in_transaction: false,
                 committed: None,
                 statement: None,
@@ -305,6 +310,11 @@ impl Pager {
         Ok(self.state.borrow().disk.create_temporary()?)
     }
 
+    /// Opens the log of the version store.
+    pub(crate) fn open_row_log(&self) -> Result<Box<dyn File>> {
+        Ok(self.state.borrow().disk.create(FileName::RowLog)?)
+    }
+
     /// Returns the bytes of a page, so that you can change them.
     ///
     /// The database header, in the first 100 bytes of page 1, belongs to the pager. Do not
@@ -329,6 +339,13 @@ impl Pager {
             // The database had no table until now.
             header.schema_format = header::MAX_SCHEMA_FORMAT;
         }
+        Ok(())
+    }
+
+    /// Changes how the next commit marks the database.
+    pub(crate) fn set_journal_mode(&mut self, mode: JournalMode) -> Result<()> {
+        self.change_page(PageNo::FIRST)?;
+        self.header.get_mut().journal_mode = mode;
         Ok(())
     }
 
