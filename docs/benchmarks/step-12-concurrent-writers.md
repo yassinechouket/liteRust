@@ -1,6 +1,6 @@
 # Benchmark of step 12. Concurrent writers
 
-[All benchmarks](README.md) | Before: [step 11, async I/O](step-11-async-io.md)
+[All benchmarks](README.md) | Before: [step 11, async I/O](step-11-async-io.md) | Next: [step 12b, faster commits](step-12b-faster-commits.md)
 
 With 16 threads that change different rows, liteRust now makes about 6,400 commits per second, and each one is safe on the disk. SQLite makes about 820, with one thread as well as with 16. If only one thread writes, SQLite is still a little faster.
 
@@ -49,7 +49,7 @@ Each thread has its own rows, so there are no conflicts. The statement is `UPDAT
 
 **But the threads of SQLite do not get equal shares.** The thread that has just made a commit is awake, so it usually gets the lock again. The others sleep up to 100 ms, and find the database locked when they wake up. In a separate test, 16 threads tried to write for two seconds. In one round, one thread of SQLite made 1,686 commits, and each of the 15 others made one. In all six rounds, at least 12 threads made only one commit. With the version store, each thread made 777 or 778 commits in the same round, and nobody waited longer than 6 ms.
 
-**liteRust with one writer is about half as fast as SQLite.** One reason is easy to see: it opens the log for each commit, and closes it again. In another test, a program without a database made 840 syncs per second, and only 540 if it opened and closed the file each time. The version store keeps its log open. So this would be a good next improvement.
+**liteRust with one writer is about half as fast as SQLite.** One reason is easy to see: it opens the log for each commit, and closes it again. In another test, a program without a database made 840 syncs per second, and only 540 if it opened and closed the file each time. The version store keeps its log open. So this would be a good next improvement, and [step 12b](step-12b-faster-commits.md) makes it.
 
 ## A search through the whole table
 

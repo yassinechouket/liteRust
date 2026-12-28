@@ -397,6 +397,7 @@ If all threads want the same row, nothing gets faster. Then seven of eight attem
 - **Serializable transactions.** The store does not know what a transaction has read.
 - **Several versions of tables.** Turso allows `CREATE TABLE` in a concurrent transaction. We need the whole database for ourselves.
 - **More than one process.** The store is in the memory of one process. A second process gets the error "database is locked".
+- **A visit of SQLite.** While a store is open, do not open the file with SQLite. SQLite gets an error, but when it closes, it deletes the `-shm` file with our lock. Then a second process can open its own store, and commits are lost.
 - **A commit that does not hold up the others.** The search for conflicts is behind one lock. Exercise 4 is about this.
 - **A check of the index.** Without a store, a change notices if an index does not have the old entry, and reports a damaged database. With a store, it only notes that this entry is deleted.
 - **Savepoints.** `SAVEPOINT` could undo a part of a transaction. A statement that fails already does this on its own.
@@ -433,7 +434,7 @@ If all threads want the same row, nothing gets faster. Then seven of eight attem
 
 ## The end of the plan
 
-This was the last step. The [plan](../../PLAN.md) started with 100 bytes at the beginning of a file. Now there is a program that understands SQL, chooses an index, sorts more rows than fit into memory, survives a crash, and lets many threads write at the same time. And real SQLite can still read its files.
+This was the last step of the plan. Only a short [extra lesson](12b-faster-commits.md) follows, which makes a single writer faster. The [plan](../../PLAN.md) started with 100 bytes at the beginning of a file. Now there is a program that understands SQL, chooses an index, sorts more rows than fit into memory, survives a crash, and lets many threads write at the same time. And real SQLite can still read its files.
 
 Three ideas came back in almost every lesson:
 

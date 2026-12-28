@@ -131,6 +131,12 @@ The project has three parts. You can stop after any step and still have somethin
 - **Algorithms.** Multi-version concurrency control (MVCC) with begin and end timestamps, based on the Hekaton design that Turso follows. Snapshot isolation with conflict detection at commit.
 - **Done when.** Two transactions that change different rows both commit. Two transactions that change the same row do not.
 
+### Step 12b. Faster commits
+
+- **Build.** Nothing new for a user. A commit with one writer needs less time, because the log stays open.
+- **Algorithms.** A proof that nobody has deleted the open log, with the change counter of the database file.
+- **Done when.** A commit does not look for the log again, and random tests with real SQLite on the same files lose no change.
+
 ## Decisions
 
 | Decision | Reason | Cost |
