@@ -767,6 +767,35 @@ fn of_two_stores_that_start_together_only_one_works() {
     assert_eq!(list(&db, "SELECT money FROM accounts WHERE id = 1"), "7");
 }
 
+/// While a store starts, another connection can repair the database. If it stops after the change
+/// of the mode, the row log is still the one of the store. But others can use the database now.
+#[test]
+fn a_store_does_not_start_without_its_mode() {
+    let file = TempDb::create("mvcc_mode", ACCOUNTS);
+    let (mut working, mut stopped) = (0, 0);
+    for changes in 0..20 {
+        let disk = MemoryDisk::with_database(file.read());
+        let theirs = TestDisk::with_files(disk.clone());
+        theirs.fail_after(Some(changes));
+        let ours = TestDisk::with_files(disk.clone());
+        ours.run_before_lock(FileName::StoreLock, Lock::Shared, move || {
+            drop(open_disk(theirs, None));
+        });
+        match open_disk(ours, Some(&Arc::default())) {
+            Ok(_store) => {
+                let result = open_disk(disk, None);
+                assert!(matches!(result, Err(Error::Locked)), "{changes} changes");
+                working += 1;
+            }
+            Err(error) => {
+                assert!(matches!(error, Error::Locked), "{error}");
+                stopped += 1;
+            }
+        }
+    }
+    assert!(working > 0 && stopped > 0, "{working} and {stopped}");
+}
+
 /// A crash can leave a log whose rows are already in the B-trees. Later, the rows change without
 /// a store. Then the next store starts, and crashes too.
 #[test]

@@ -22,8 +22,9 @@ use crate::{Error, Result};
 /// Many connections can read the same file while one of them changes it. Each query sees the
 /// state from its start, even if another connection commits while the query runs.
 ///
-/// Do not use the same file with SQLite at the same time. On Windows, the locks of both exclude
-/// each other. On Linux and macOS, they do not.
+/// Do not use the same file with SQLite at the same time. On Windows, only one of them can write,
+/// but SQLite can overwrite pages that a query of liteRust still needs. On Linux and macOS, they do
+/// not see each other's locks at all.
 ///
 /// Only one thread can use it, so this does not compile:
 ///
