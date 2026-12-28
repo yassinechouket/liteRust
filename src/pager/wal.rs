@@ -29,7 +29,12 @@ use crate::io::{Completion, File};
 /// [`refresh`](Self::refresh), and this is what makes a snapshot.
 #[derive(Debug, Default)]
 pub(super) struct Wal {
+    /// This stays open between two transactions, so somebody can delete it in the meantime.
     file: Option<Box<dyn File>>,
+    /// Whether the name of the file survives a power failure.
+    has_safe_name: bool,
+    /// Whether everybody who empties or deletes the log knows all of our frames, and copies them.
+    is_known_to_all: bool,
     /// The header, or `None` if the log has no valid data.
     header: Option<WalHeader>,
     end: End,
@@ -50,7 +55,6 @@ struct End {
 
 /// What the log file has now, compared with the last time.
 pub(super) struct Look {
-    file: Option<Box<dyn File>>,
     header: Option<WalHeader>,
     /// Whether the log still starts with all the frames that we know.
     is_continued: bool,
@@ -60,6 +64,11 @@ pub(super) struct Look {
 }
 
 impl Look {
+    /// Returns true if the log still starts with all the frames that we know.
+    pub(super) fn is_continued(&self) -> bool {
+        self.is_continued
+    }
+
     /// Returns true if nobody has committed anything.
     pub(super) fn is_unchanged(&self) -> bool {
         self.is_continued && self.new_frames.is_empty()
@@ -77,19 +86,53 @@ impl Wal {
         Some((self.header?.page_size, self.end.page_count?))
     }
 
+    /// Uses the log file that somebody has just opened, or `None` if there is no log.
+    pub(super) fn set_file(&mut self, file: Option<Box<dyn File>>) {
+        self.file = file;
+        self.has_safe_name = false;
+    }
+
+    /// Like [`set_file`](Self::set_file), for a file that [`Disk::create`] has returned.
+    ///
+    /// [`Disk::create`]: crate::io::Disk::create
+    pub(super) fn set_file_with_safe_name(&mut self, file: Box<dyn File>) {
+        self.file = Some(file);
+        self.has_safe_name = true;
+    }
+
+    /// Returns true if there was a log when somebody last looked for it.
+    pub(super) fn has_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Returns true if a commit can go into the file that we have.
+    pub(super) fn has_safe_name(&self) -> bool {
+        self.has_safe_name
+    }
+
+    /// Notes whether others know all the frames that we know, or will read them.
+    pub(super) fn set_known_to_all(&mut self, is_known: bool) {
+        self.is_known_to_all = is_known;
+    }
+
+    /// Returns true if nobody deletes the log before our frames are in the database file.
+    pub(super) fn is_known_to_all(&self) -> bool {
+        self.is_known_to_all
+    }
+
     /// Compares the log file with what we know, without using the result yet.
-    pub(super) fn look(&self, mut file: Option<Box<dyn File>>) -> Result<Look> {
+    pub(super) fn look(&mut self) -> Result<Look> {
         let mut header = None;
         let mut end = End::default();
         let mut is_continued = false;
-        if let Some(file) = &mut file {
+        if let Some(file) = &mut self.file {
             let mut bytes = [0; HEADER_LEN];
             if read(file.as_mut(), 0, &mut bytes)? {
                 header = WalHeader::parse(&bytes)?;
             }
             if let Some(header) = &header {
                 is_continued = self.header.as_ref() == Some(header)
-                    && self.still_has_last_frame(header, file.as_mut())?;
+                    && still_has_last_frame(self.end, header, file.as_mut())?;
                 end = if is_continued {
                     self.end
                 } else {
@@ -101,27 +144,16 @@ impl Wal {
             }
         }
         let mut new_frames = Vec::new();
-        if let (Some(file), Some(header)) = (&mut file, &header) {
+        if let (Some(file), Some(header)) = (&mut self.file, &header) {
             end = find_transactions(file.as_mut(), header, end, &mut new_frames)?;
         }
         Ok(Look {
             // Without a log before and after, there is no new transaction either.
             is_continued: is_continued || (header.is_none() && self.header.is_none()),
-            file,
             header,
             end,
             new_frames,
         })
-    }
-
-    /// Checks one frame, which is enough. Its checksum covers all frames before it.
-    fn still_has_last_frame(&self, header: &WalHeader, file: &mut dyn File) -> Result<bool> {
-        let Some(last) = self.end.frames.checked_sub(1) else {
-            return Ok(true);
-        };
-        let mut checksum = [0; 8];
-        let is_there = read(file, header.frame_offset(last) + 16, &mut checksum)?;
-        Ok(is_there && Checksum::from_bytes(checksum) == self.end.checksum)
     }
 
     /// Moves to the end of the log that `look` found.
@@ -131,7 +163,6 @@ impl Wal {
         if !look.is_continued {
             self.index.clear();
         }
-        self.file = look.file;
         self.header = look.header;
         self.end = look.end;
         let changed = look.new_frames.iter().map(|(page, _)| *page).collect();
@@ -168,7 +199,8 @@ impl Wal {
     /// Adds a transaction, and waits until it is on the disk.
     ///
     /// The caller must have the lock for writing, and must have called
-    /// [`refresh`](Self::refresh) after it got the lock. If the database reserves
+    /// [`refresh`](Self::refresh) after it got the lock. There must be a file
+    /// [with a safe name](Self::has_safe_name). If the database reserves
     /// bytes at the end of each page, `reserved` has them for all `pages`. A new log needs a random
     /// `salt`, which makes it different from every older one.
     ///
@@ -177,13 +209,13 @@ impl Wal {
     /// After an error, call [`cut`](Self::cut).
     pub(super) fn append(
         &mut self,
-        mut file: Box<dyn File>,
         page_size: PageSize,
         pages: &BTreeMap<PageNo, Page>,
         reserved: &HashMap<PageNo, Vec<u8>>,
         page_count: u32,
         salt: u64,
     ) -> Result<()> {
+        let file = self.file.as_mut().expect("the caller has set a file");
         let (header, mut end) = match self.header {
             Some(header) if self.end.frames > 0 => (header, self.end),
             _ => {
@@ -220,7 +252,8 @@ impl Wal {
         file.sync()?;
 
         end.page_count = Some(page_count);
-        self.file = Some(file);
+        // A writer has a lock on the `-shm` file, so SQLite does not have the log open now.
+        self.is_known_to_all = true;
         self.header = Some(header);
         self.end = end;
         self.index.extend(new_frames);
@@ -231,12 +264,14 @@ impl Wal {
     ///
     /// The commit may be complete in the file although we got an error. Nobody may find it
     /// later, because we have told our caller that it failed.
-    pub(super) fn cut(&mut self, file: &mut dyn File) -> Result<()> {
+    pub(super) fn cut(&mut self) -> Result<()> {
         let end = match &self.header {
             Some(header) if self.end.frames > 0 => header.frame_offset(self.end.frames),
             _ => 0,
         };
-        if file.size()? > end {
+        if let Some(file) = &mut self.file
+            && file.size()? > end
+        {
             file.set_size(end)?;
             file.sync()?;
         }
@@ -271,6 +306,16 @@ impl Wal {
         }
         Ok(())
     }
+}
+
+/// Checks the frame before `end`, which is enough. Its checksum covers all frames before it.
+fn still_has_last_frame(end: End, header: &WalHeader, file: &mut dyn File) -> Result<bool> {
+    let Some(last) = end.frames.checked_sub(1) else {
+        return Ok(true);
+    };
+    let mut checksum = [0; 8];
+    let is_there = read(file, header.frame_offset(last) + 16, &mut checksum)?;
+    Ok(is_there && Checksum::from_bytes(checksum) == end.checksum)
 }
 
 /// Reads all complete transactions after `end`, and returns the new end.
@@ -308,7 +353,7 @@ fn find_transactions(
 }
 
 /// Fills `bytes`, or returns false if the file ends before.
-fn read(file: &mut dyn File, offset: u64, bytes: &mut [u8]) -> Result<bool> {
+pub(super) fn read(file: &mut dyn File, offset: u64, bytes: &mut [u8]) -> Result<bool> {
     match file.read_at(offset, bytes) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
