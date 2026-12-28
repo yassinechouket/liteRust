@@ -61,6 +61,7 @@ cargo bench
 | 10 | [Sort, group, and join](docs/lessons/10-sort-group-and-join.md) | Done |
 | 11 | [Async I/O and simulation](docs/lessons/11-async-io-and-simulation.md) | Done |
 | 12 | [Concurrent writers](docs/lessons/12-concurrent-writers.md) | Done |
+| 12b | [Faster commits](docs/lessons/12b-faster-commits.md) | Done |
 
 Each step on `main` has a git tag, such as `step-00`.
 

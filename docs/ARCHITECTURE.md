@@ -134,6 +134,8 @@ The rows of the store move into the B-trees when the row log is larger than 1 MB
 
 A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-shm`. A checkpoint needs both files for itself, because it changes the database file, and empties the log at the end. The first commit to a database with a rollback journal also needs both, because SQLite does not notice a new log while it reads. [Lesson 8](lessons/08-transactions-and-recovery.md) explains why this is enough.
 
+A connection keeps the log open between its transactions, but it has no lock then, so SQLite can delete the log. At the start of each transaction, liteRust compares the change counter in `file.db` with the newest one that it knows from the log. If the database is older, the log is still needed, and nobody has deleted it. Otherwise, liteRust looks for the log again. This works only if no SQLite had the log open when we read our newest commit, so liteRust also checks that `file.db-shm` is empty. [Lesson 12b](lessons/12b-faster-commits.md) explains this rule.
+
 All connections of one version store together count as one writer. Each of them has a shared lock on `file.db-shm` as long as it is open, so nobody else can become the writer. The byte for the journal mode in the header is then 254, so SQLite does not open the file.
 
 ## Core types

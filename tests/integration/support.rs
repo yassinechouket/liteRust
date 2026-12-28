@@ -131,6 +131,8 @@ struct TestDiskState {
     /// Giving back a lock is an error. Closing the file still works.
     keeps_locks: Cell<bool>,
     cannot_open: Cell<bool>,
+    /// The files that somebody has looked for, from the oldest to the newest.
+    opened: RefCell<Vec<(FileName, Wish)>>,
     /// The number of operations on temporary files that still work before the disk fails.
     temporary_left: Cell<Option<usize>>,
     /// Another connection runs this SQL just before somebody opens the file for the write lock.
@@ -138,6 +140,13 @@ struct TestDiskState {
     /// Somebody writes this file just before the next exclusive lock on the database.
     file_before_exclusive: RefCell<Option<(FileName, Vec<u8>)>>,
     before_lock: RefCell<Option<(FileName, Lock, Story)>>,
+}
+
+/// What to do if a file does not exist.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wish {
+    Open,
+    Create,
 }
 
 /// Something that happens in the middle of somebody else's work.
@@ -205,6 +214,25 @@ impl TestDisk {
         self.0.log.borrow().clone()
     }
 
+    /// Returns how often somebody has looked for this file.
+    pub fn times_opened(&self, name: FileName) -> usize {
+        let opened = self.0.opened.borrow();
+        opened.iter().filter(|(other, _)| *other == name).count()
+    }
+
+    /// Returns how often somebody has called [`Disk::create`] for this file.
+    pub fn times_created(&self, name: FileName) -> usize {
+        let opened = self.0.opened.borrow();
+        let wanted = (name, Wish::Create);
+        opened.iter().filter(|other| **other == wanted).count()
+    }
+
+    /// Does what SQLite does when its last connection closes.
+    pub fn move_log_and_delete_it(&self) {
+        self.set_bytes(self.saved_bytes());
+        self.0.files.remove(FileName::Log);
+    }
+
     pub fn fail_after(&self, changes: Option<usize>) {
         self.0.changes_left.set(changes);
     }
@@ -270,6 +298,7 @@ impl Disk for TestDisk {
         if self.0.cannot_open.get() {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        self.0.opened.borrow_mut().push((name, Wish::Open));
         let file = self.0.files.open(name)?;
         Ok(file.map(|_| -> Box<dyn File> { Box::new(self.file(name)) }))
     }
@@ -282,7 +311,7 @@ impl Disk for TestDisk {
                 Database::new(pager).unwrap().execute(&sql).unwrap();
             }
         }
-        self.0.files.create(name)?;
+        self.0.opened.borrow_mut().push((name, Wish::Create));
         Ok(Box::new(self.file(name)))
     }
 

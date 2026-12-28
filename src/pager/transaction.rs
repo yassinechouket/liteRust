@@ -16,6 +16,12 @@
 //! creates the log. SQLite looks for a log only when it starts to read. A connection that is
 //! already reading would go on without the log, and one of the two changes would be lost.
 //!
+//! A connection keeps the log open between its transactions, because to look for a file by its name
+//! can take half as long as a sync. It has no lock then, so SQLite can delete the log. But SQLite
+//! first copies all commits that it knows into the database file, and this also copies the newest
+//! change counter. So if SQLite knows our newest commit, and the counter in the database file is
+//! older than ours, the log is still the right one.
+//!
 //! The connections of a version store share the lock on the `-shm` file for as long as they are
 //! open. This keeps all other writers out, and the store chooses the writer among them.
 
@@ -24,6 +30,7 @@ use std::mem;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::wal::{self, Look};
 use super::{Condition, Pager, State, has_data, has_hot_journal};
 use crate::format::header::{self, DatabaseHeader, JournalMode};
 use crate::format::page::PageNo;
@@ -168,7 +175,10 @@ impl Pager {
         let mut lock = self.lock_for_writing()?;
         let result = self.open_snapshot().and_then(|()| {
             self.check_supports_changes()?;
-            self.state.get_mut().check_newest()
+            if had_snapshot {
+                self.state.get_mut().check_newest()?;
+            }
+            Ok(())
         });
         let state = self.state.get_mut();
         match result {
@@ -435,12 +445,14 @@ impl State {
 
     /// Finds the newest state of the database. We must have a lock on its file.
     fn refresh(&mut self) -> Result<Mark> {
+        // On Unix, SQLite does not see our locks. If it was already reading before our first change,
+        // it can write a journal while the log is there. So we always look for one.
         self.condition = if has_hot_journal(self.disk.as_ref())? {
             Condition::HotJournal
         } else {
             Condition::Good
         };
-        let look = self.wal.look(self.disk.open(FileName::Log)?)?;
+        let look = self.look_at_log()?;
         // If reading the new state fails, the old one must not come back at the next call.
         let known = self.committed.take();
         match self.wal.refresh(look) {
@@ -462,10 +474,63 @@ impl State {
         Ok(mark)
     }
 
+    /// Looks for new transactions in the log, and opens it again if somebody can have deleted it.
+    fn look_at_log(&mut self) -> Result<Look> {
+        if self.wal.is_known_to_all() && self.wal.frames() > 0 && self.is_database_older()? {
+            let look = self.wal.look()?;
+            if look.is_unchanged() {
+                return Ok(look);
+            }
+            // If the log does not continue, a failed commit was cut out of it. It can even be empty
+            // now, and SQLite deletes an empty log without a change of the database.
+            if look.is_continued() {
+                self.check_who_knows_log()?;
+                return Ok(look);
+            }
+        }
+        self.wal.set_file(self.disk.open(FileName::Log)?);
+        let look = self.wal.look()?;
+        self.check_who_knows_log()?;
+        Ok(look)
+    }
+
+    /// Finds out whether SQLite will use all the frames that we have just read.
+    ///
+    /// While SQLite has the log open, it keeps a list of the frames in the `-shm` file. If it stops
+    /// in the middle of a commit, we can read this commit, but it is not in the list. The other
+    /// connections of SQLite then delete the log without copying it. But if there is no list now,
+    /// SQLite must read the whole log to make a new one.
+    fn check_who_knows_log(&mut self) -> Result<()> {
+        let has_list = has_data(self.disk.as_ref(), FileName::Lock)?;
+        self.wal.set_known_to_all(!has_list);
+        Ok(())
+    }
+
+    /// Returns true if the database file does not have the newest transaction that we know.
+    ///
+    /// The change counter never goes back, but after 2^32 changes it starts again at zero.
+    fn is_database_older(&mut self) -> Result<bool> {
+        let mut start = [0; header::LEN];
+        let is_there = wal::read(self.file.as_mut(), 0, &mut start)?;
+        let (Some(known), true) = (&self.committed, is_there) else {
+            return Ok(false);
+        };
+        Ok(DatabaseHeader::parse(&start).is_ok_and(|saved| {
+            let missing = known
+                .header
+                .change_counter
+                .wrapping_sub(saved.change_counter);
+            missing.cast_signed() > 0
+        }))
+    }
+
     /// Returns an error if somebody has committed since our snapshot.
     fn check_newest(&mut self) -> Result<()> {
-        let look = self.wal.look(self.disk.open(FileName::Log)?)?;
-        if look.is_unchanged() {
+        // Our lock keeps the log where it is. But if there was none, there can be one now.
+        if !self.wal.has_file() {
+            self.wal.set_file(self.disk.open(FileName::Log)?);
+        }
+        if self.wal.look()?.is_unchanged() {
             Ok(())
         } else {
             Err(Error::Locked)
@@ -519,12 +584,15 @@ impl State {
                 reserved.insert(page, self.read_reserved(header, page)?);
             }
         }
-        let file = self.disk.create(FileName::Log)?;
+        if !self.wal.has_safe_name() {
+            let file = self.disk.create(FileName::Log)?;
+            self.wal.set_file_with_safe_name(file);
+        }
         let salt = self.disk.random();
         let pages = self.cache.changed();
         let result = self
             .wal
-            .append(file, header.page_size, pages, &reserved, page_count, salt);
+            .append(header.page_size, pages, &reserved, page_count, salt);
         if result.is_err() && !matches!(self.remove_failed_commit(), Ok(true)) {
             self.condition = Condition::Lost;
         }
@@ -540,8 +608,7 @@ impl State {
         self.file.unlock()?;
         let is_alone = self.file.try_lock(Lock::Exclusive)?;
         if is_alone {
-            let mut log = self.disk.create(FileName::Log)?;
-            self.wal.cut(log.as_mut())?;
+            self.wal.cut()?;
             self.file.unlock()?;
         }
         // Our lock on the other file still prevents a checkpoint, so our snapshot stays valid.

@@ -210,7 +210,7 @@ The tests of the earlier steps do most of the work, because no result may change
 ## What is missing
 
 - **Prepared statements.** SQLite can compile a query once and run it many times. For a search by id in a transaction, compiling takes most of our time.
-- **Open files.** Keeping the log open would save most of the 95 µs. But another program can delete the log and create a new one, and we would read the old one for ever. SQLite prevents this with locks in shared memory.
+- **Open files.** Keeping the log open would save a good part of the 95 µs. But another program can delete the log and create a new one, and we would read the old one for ever. SQLite prevents this with a lock that each connection keeps as long as it is open. [Lesson 12b](12b-faster-commits.md) finds another way.
 - **Sorting for `CREATE INDEX`.** We still search the place of each entry from the root. Step 10 builds the sorter.
 - **A part of a long record.** If one value is on overflow pages, we join the whole record, also for a short value at its start.
 

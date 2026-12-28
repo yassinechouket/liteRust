@@ -344,9 +344,11 @@ impl File for RealFile {
 }
 
 /// Files that exist only in memory. A clone shows the same files.
+///
+/// As on a real disk, an open file stays usable after somebody has [removed](Self::remove) it.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryDisk {
-    files: Rc<RefCell<BTreeMap<FileName, StoredFile>>>,
+    files: Rc<RefCell<BTreeMap<FileName, Rc<RefCell<StoredFile>>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -369,21 +371,29 @@ impl MemoryDisk {
         let files = self.files.borrow();
         files
             .get(&name)
-            .map_or_else(Vec::new, |file| file.bytes.clone())
+            .map_or_else(Vec::new, |file| file.borrow().bytes.clone())
     }
 
     /// Replaces the content of a file.
     pub fn write(&self, name: FileName, bytes: Vec<u8>) {
-        self.files.borrow_mut().entry(name).or_default().bytes = bytes;
+        self.stored(name).borrow_mut().bytes = bytes;
     }
 
-    /// Returns a file, which does not have to exist yet.
+    /// Deletes a file. Whoever has it open can go on, but nobody else can find it.
+    pub fn remove(&self, name: FileName) {
+        self.files.borrow_mut().remove(&name);
+    }
+
+    /// Opens a file, and creates it if it does not exist.
     pub fn file(&self, name: FileName) -> MemoryFile {
         MemoryFile {
-            disk: self.clone(),
-            name,
+            stored: self.stored(name),
             lock: None,
         }
+    }
+
+    fn stored(&self, name: FileName) -> Rc<RefCell<StoredFile>> {
+        Rc::clone(self.files.borrow_mut().entry(name).or_default())
     }
 }
 
@@ -397,7 +407,6 @@ impl Disk for MemoryDisk {
     }
 
     fn create(&self, name: FileName) -> io::Result<Box<dyn File>> {
-        self.files.borrow_mut().entry(name).or_default();
         Ok(Box::new(self.file(name)))
     }
 
@@ -410,19 +419,8 @@ impl Disk for MemoryDisk {
 /// One file of a [`MemoryDisk`].
 #[derive(Debug)]
 pub struct MemoryFile {
-    disk: MemoryDisk,
-    name: FileName,
+    stored: Rc<RefCell<StoredFile>>,
     lock: Option<Lock>,
-}
-
-impl MemoryFile {
-    fn with_stored<T>(&self, action: impl FnOnce(&mut StoredFile) -> T) -> T {
-        action(self.disk.files.borrow_mut().entry(self.name).or_default())
-    }
-
-    fn with_bytes<T>(&self, action: impl FnOnce(&mut Vec<u8>) -> T) -> T {
-        self.with_stored(|file| action(&mut file.bytes))
-    }
 }
 
 impl Drop for MemoryFile {
@@ -433,35 +431,33 @@ impl Drop for MemoryFile {
 
 impl File for MemoryFile {
     fn size(&mut self) -> io::Result<u64> {
-        Ok(self.with_bytes(|stored| stored.len() as u64))
+        Ok(self.stored.borrow().bytes.len() as u64)
     }
 
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        self.with_bytes(|stored| {
-            let stored = usize::try_from(offset)
-                .ok()
-                .and_then(|start| stored.get(start..)?.get(..bytes.len()))
-                .ok_or(ErrorKind::UnexpectedEof)?;
-            bytes.copy_from_slice(stored);
-            Ok(())
-        })
+        let stored = &self.stored.borrow().bytes;
+        let stored = usize::try_from(offset)
+            .ok()
+            .and_then(|start| stored.get(start..)?.get(..bytes.len()))
+            .ok_or(ErrorKind::UnexpectedEof)?;
+        bytes.copy_from_slice(stored);
+        Ok(())
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let start = usize::try_from(offset).map_err(|_| ErrorKind::FileTooLarge)?;
         let end = start + bytes.len();
-        self.with_bytes(|stored| {
-            if end > stored.len() {
-                stored.resize(end, 0);
-            }
-            stored[start..end].copy_from_slice(bytes);
-        });
+        let stored = &mut self.stored.borrow_mut().bytes;
+        if end > stored.len() {
+            stored.resize(end, 0);
+        }
+        stored[start..end].copy_from_slice(bytes);
         Ok(())
     }
 
     fn set_size(&mut self, size: u64) -> io::Result<()> {
         let size = usize::try_from(size).map_err(|_| ErrorKind::FileTooLarge)?;
-        self.with_bytes(|stored| stored.resize(size, 0));
+        self.stored.borrow_mut().bytes.resize(size, 0);
         Ok(())
     }
 
@@ -471,7 +467,8 @@ impl File for MemoryFile {
 
     fn try_lock(&mut self, lock: Lock) -> io::Result<bool> {
         debug_assert_eq!(self.lock, None, "a file has only one lock");
-        let is_free = self.with_stored(|file| match lock {
+        let mut file = self.stored.borrow_mut();
+        let is_free = match lock {
             Lock::Shared if !file.is_locked => {
                 file.shared_locks += 1;
                 true
@@ -481,18 +478,18 @@ impl File for MemoryFile {
                 true
             }
             _ => false,
-        });
+        };
         self.lock = is_free.then_some(lock);
         Ok(is_free)
     }
 
     fn unlock(&mut self) -> io::Result<()> {
-        let lock = self.lock.take();
-        self.with_stored(|file| match lock {
+        let mut file = self.stored.borrow_mut();
+        match self.lock.take() {
             Some(Lock::Shared) => file.shared_locks -= 1,
             Some(Lock::Exclusive) => file.is_locked = false,
             None => {}
-        });
+        }
         Ok(())
     }
 }
