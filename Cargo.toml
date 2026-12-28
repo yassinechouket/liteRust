@@ -24,6 +24,10 @@ name = "async_io"
 harness = false
 
 [[bench]]
+name = "writers"
+harness = false
+
+[[bench]]
 name = "progress"
 harness = false
 

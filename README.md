@@ -25,6 +25,7 @@ cargo run -- log file.db
 cargo run -- record 04 00 17 01 67 72 61 63 65 55
 cargo run -- parse "SELECT 1 + 2 * 3"
 cargo run --example scans
+cargo run --release --example bank
 cargo test
 cargo bench
 ```
@@ -39,6 +40,7 @@ cargo bench
 - `record` decodes the bytes of one row.
 - `parse` shows how liteRust understands SQL, with parentheses around every operator.
 - `cargo run --example scans` runs three queries at the same time on one thread, with a simulated slow disk.
+- `cargo run --release --example bank` lets 8 threads move coins between accounts at the same time. A database accepts many writers if each connection comes from `Database::open_shared`.
 - `cargo bench` compares the speed with SQLite. The [benchmarks](docs/benchmarks/README.md) have one page for each measured step, and a table that shows the progress.
 
 ## Progress
@@ -58,7 +60,7 @@ cargo bench
 | 9b | [Make it faster](docs/lessons/09b-make-it-faster.md) | Done |
 | 10 | [Sort, group, and join](docs/lessons/10-sort-group-and-join.md) | Done |
 | 11 | [Async I/O and simulation](docs/lessons/11-async-io-and-simulation.md) | Done |
-| 12 | Concurrent writers | Next |
+| 12 | [Concurrent writers](docs/lessons/12-concurrent-writers.md) | Done |
 
 Each step on `main` has a git tag, such as `step-00`.
 

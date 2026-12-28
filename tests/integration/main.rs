@@ -6,6 +6,7 @@ mod cli;
 mod database;
 mod header;
 mod index;
+mod mvcc;
 mod page;
 mod pager;
 mod query;

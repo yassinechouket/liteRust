@@ -74,7 +74,7 @@ impl Table {
     }
 
     /// Finds a table by its name, and reads its columns from its `CREATE TABLE` text.
-    fn without_indexes(schema: &Schema, name: &str) -> Result<Self> {
+    pub(super) fn without_indexes(schema: &Schema, name: &str) -> Result<Self> {
         let is_name = |known: &str| known.eq_ignore_ascii_case(name);
         if is_name(SCHEMA_TABLE) || is_name(OLD_SCHEMA_TABLE) {
             return Self::parse(PageNo::FIRST, SCHEMA_TABLE_SQL);

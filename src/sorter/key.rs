@@ -37,7 +37,7 @@ const ZERO_BYTE: [u8; 2] = [0, 0xff];
 pub(crate) const NUMBER_LEN: usize = 11;
 
 /// Adds the encoded key to `out`.
-pub(super) fn encode(values: &[Value], order: &[SortColumn], out: &mut Vec<u8>) {
+pub(crate) fn encode(values: &[Value], order: &[SortColumn], out: &mut Vec<u8>) {
     debug_assert_eq!(values.len(), order.len());
     for (value, column) in values.iter().zip(order) {
         let start = out.len();

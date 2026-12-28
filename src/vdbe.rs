@@ -23,10 +23,11 @@ use std::mem;
 use std::rc::Rc;
 use std::task::{Poll, ready};
 
-use crate::btree::{self, IndexPosition, Position};
+use crate::btree::{self, Position};
 use crate::format::cell::Payload;
 use crate::format::page::PageNo;
 use crate::format::record;
+use crate::mvcc::{EntryPosition, Merged, Transaction, View};
 use crate::pager::{Pager, Snapshot};
 use crate::sorter::{NUMBER_LEN, Sorter};
 use crate::value::{Affinity, KeyOrder, ValueRef};
@@ -127,14 +128,37 @@ impl Program {
 pub struct Rows<'db> {
     /// All rows come from this state, even if another connection changes the table.
     snapshot: Snapshot<'db>,
+    reader: Reader<'db>,
     machine: Machine,
+}
+
+/// The transaction of a version store that a query belongs to.
+#[derive(Debug)]
+pub(crate) enum Reader<'db> {
+    /// The pages have everything. There is no store, or the transaction does not use it.
+    None,
+    /// The query is part of a longer transaction.
+    Shared(&'db Transaction),
+    /// The transaction ends with the last query that uses it.
+    Owned(Rc<Transaction>),
+}
+
+impl Reader<'_> {
+    fn transaction(&self) -> Option<&Transaction> {
+        match self {
+            Self::None => None,
+            Self::Shared(transaction) => Some(transaction),
+            Self::Owned(transaction) => Some(transaction),
+        }
+    }
 }
 
 impl<'db> Rows<'db> {
     /// Starts a program that does not change the database.
-    pub(crate) fn new(snapshot: Snapshot<'db>, program: Program) -> Self {
+    pub(crate) fn new(snapshot: Snapshot<'db>, reader: Reader<'db>, program: Program) -> Self {
         Self {
             snapshot,
+            reader,
             machine: Machine::new(program),
         }
     }
@@ -149,8 +173,8 @@ impl<'db> Rows<'db> {
     /// The read goes on in the background. Work on something else, or call
     /// [`Database::wait`](crate::Database::wait), and then call this function again.
     ///
-    /// Only a scan of a table gives way like this. A search, a scan of an index, and a large sort
-    /// still wait for the disk here.
+    /// Only a scan of a table gives way like this, and only without a version store. A search, a
+    /// scan of an index, and a large sort still wait for the disk here.
     ///
     /// # Examples
     ///
@@ -182,7 +206,10 @@ impl<'db> Rows<'db> {
     /// # Ok::<(), literust::Error>(())
     /// ```
     pub fn poll_next(&mut self) -> Poll<Option<Result<Vec<Value>>>> {
-        let mut access = Access::Read(self.snapshot.pager());
+        let mut access = Access::Read(View {
+            pager: self.snapshot.pager(),
+            transaction: self.reader.transaction(),
+        });
         self.machine.run(&mut access).map(Result::transpose)
     }
 }
@@ -192,9 +219,7 @@ impl Iterator for Rows<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let pager = self.snapshot.pager();
-        let mut access = Access::Read(pager);
-        let row = pager.wait_for(|| self.machine.run(&mut access));
-        row.transpose()
+        pager.wait_for(|| self.poll_next())
     }
 }
 
@@ -208,14 +233,7 @@ pub(crate) fn execute(program: Program, pager: &mut Pager) -> Result<u64> {
         pager.begin_statement();
     }
     let mut machine = Machine::new(program);
-    let result = loop {
-        match machine.run(&mut Access::Write(pager)) {
-            Poll::Ready(Ok(Some(_))) => {} // nobody wants the rows
-            Poll::Ready(Ok(None)) => break Ok(machine.changed_rows),
-            Poll::Ready(Err(error)) => break Err(error),
-            Poll::Pending => pager.wait(),
-        }
-    };
+    let result = machine.run_to_end(&mut Access::Pages(pager));
     if result.is_err() {
         match machine.undo {
             Undo::Nothing => {}
@@ -230,29 +248,108 @@ pub(crate) fn execute(program: Program, pager: &mut Pager) -> Result<u64> {
     result
 }
 
+/// Runs a program whose changes go into a transaction of a version store.
+///
+/// After an error, the transaction is as it was before the statement, except for `OR FAIL`. For
+/// `OR ROLLBACK`, the caller must end it.
+pub(crate) fn execute_concurrent(
+    program: Program,
+    pager: &Pager,
+    transaction: &mut Transaction,
+) -> (Result<u64>, Undo) {
+    transaction.begin_statement();
+    let mut machine = Machine::new(program);
+    let result = machine.run_to_end(&mut Access::Versions(pager, transaction));
+    if result.is_err() && machine.undo == Undo::Statement {
+        transaction.undo();
+    }
+    (result, machine.undo)
+}
+
 /// What the machine may do with the database.
 ///
 /// The machine borrows the pager only while it runs. So the compiler accepts many queries at the
 /// same time, but no query next to a change.
 #[derive(Debug)]
 enum Access<'a> {
-    Read(&'a Pager),
-    Write(&'a mut Pager),
+    Read(View<'a>),
+    /// Changes go into the pages, and nobody else can write.
+    Pages(&'a mut Pager),
+    /// Changes stay in the transaction, and others can write too.
+    Versions(&'a Pager, &'a mut Transaction),
 }
 
 impl Access<'_> {
-    fn pager(&self) -> &Pager {
+    fn view(&self) -> View<'_> {
         match self {
-            Self::Read(pager) => pager,
-            Self::Write(pager) => pager,
+            Self::Read(view) => *view,
+            Self::Pages(pager) => View {
+                pager,
+                transaction: None,
+            },
+            Self::Versions(pager, transaction) => View {
+                pager,
+                transaction: Some(transaction),
+            },
         }
     }
 
-    fn pager_mut(&mut self) -> &mut Pager {
+    fn pager(&self) -> &Pager {
+        self.view().pager
+    }
+
+    /// Returns the pager for a change that the version store does not know, such as a new table.
+    fn pages(&mut self) -> &mut Pager {
         match self {
-            Self::Read(_) => panic!("a program with changes needs `execute`"),
-            Self::Write(pager) => pager,
+            Self::Pages(pager) => pager,
+            _ => panic!("this program needs `execute`"),
         }
+    }
+
+    fn begin_write(&mut self) -> Result<()> {
+        match self {
+            Self::Versions(..) => Ok(()), // there can be many writers
+            _ => self.pages().begin_write(),
+        }
+    }
+
+    fn insert(&mut self, root: PageNo, rowid: i64, record: Vec<u8>) -> Result<()> {
+        match self {
+            Self::Versions(_, transaction) => transaction.insert(root, rowid, record),
+            _ => {
+                btree::insert(self.pages(), root, rowid, &record)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes a row. Returns false if the tree does not have it.
+    ///
+    /// Programs only delete what they have just read. So the row is there, except in a damaged
+    /// file. A transaction does not search for it again.
+    fn delete(&mut self, root: PageNo, rowid: i64) -> Result<bool> {
+        match self {
+            Self::Versions(_, transaction) => transaction.delete(root, rowid),
+            _ => return btree::delete(self.pages(), root, rowid),
+        }
+        Ok(true)
+    }
+
+    fn insert_entry(&mut self, root: PageNo, order: &KeyOrder, entry: &[Value]) -> Result<()> {
+        match self {
+            Self::Versions(_, transaction) => transaction.insert_entry(root, order, entry),
+            _ => btree::insert_entry(self.pages(), root, order, entry)?,
+        }
+        Ok(())
+    }
+
+    /// The same as [`delete`](Self::delete) for an index entry.
+    fn delete_entry(&mut self, root: PageNo, order: &KeyOrder, entry: &[Value]) -> Result<bool> {
+        match self {
+            Self::Versions(_, transaction) => transaction.delete_entry(root, order, entry),
+            _ => return btree::delete_entry(self.pages(), root, order, entry),
+        }
+        Ok(true)
     }
 }
 
@@ -274,12 +371,11 @@ struct Machine {
 #[derive(Debug)]
 enum Cursor {
     Table {
-        position: Position,
+        position: Merged<Position>,
         record: CurrentRecord,
     },
     Index {
-        position: IndexPosition,
-        order: Rc<KeyOrder>,
+        position: Merged<EntryPosition>,
         record: CurrentRecord,
     },
     List {
@@ -295,21 +391,20 @@ enum Cursor {
 impl Cursor {
     fn table(root: PageNo) -> Self {
         Self::Table {
-            position: Position::new(root),
+            position: Merged::table(root),
             record: CurrentRecord::default(),
         }
     }
 
     fn index(root: PageNo, order: &Rc<KeyOrder>) -> Self {
         Self::Index {
-            position: IndexPosition::new(root),
-            order: Rc::clone(order),
+            position: Merged::index(root, order),
             record: CurrentRecord::default(),
         }
     }
 
     /// Returns the place in the table, and forgets the row there because the place will change.
-    fn position(&mut self) -> &mut Position {
+    fn position(&mut self) -> &mut Merged<Position> {
         match self {
             Self::Table { position, record } => {
                 record.forget();
@@ -320,15 +415,11 @@ impl Cursor {
     }
 
     /// The same as [`position`](Self::position) for an index.
-    fn index_position(&mut self) -> (&mut IndexPosition, &KeyOrder) {
+    fn index_position(&mut self) -> &mut Merged<EntryPosition> {
         match self {
-            Self::Index {
-                position,
-                order,
-                record,
-            } => {
+            Self::Index { position, record } => {
                 record.forget();
-                (position, order)
+                position
             }
             _ => panic!("this instruction needs an index"),
         }
@@ -357,7 +448,7 @@ impl Cursor {
     fn leave(&mut self) {
         match self {
             Self::Table { .. } => self.position().reset(),
-            Self::Index { .. } => self.index_position().0.reset(),
+            Self::Index { .. } => self.index_position().reset(),
             Self::List { .. } | Self::Sorter { .. } => {}
         }
     }
@@ -365,24 +456,24 @@ impl Cursor {
     /// Moves to the first row. Returns false if there is none.
     ///
     /// Only a table returns [`Poll::Pending`]. The next call then goes on with the same move.
-    fn poll_first(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+    fn poll_first(&mut self, view: View<'_>) -> Poll<Result<bool>> {
         Poll::Ready(match self {
-            Self::Table { .. } => return self.position().poll_first(pager),
-            Self::Index { .. } => self.index_position().0.first(pager),
+            Self::Table { .. } => return self.position().poll_first(view),
+            Self::Index { .. } => return self.index_position().poll_first(view),
             Self::List { rows, current } => {
                 *current = 0;
                 Ok(!rows.is_empty())
             }
-            Self::Sorter { .. } => self.sorter().first(pager),
+            Self::Sorter { .. } => self.sorter().first(view.pager),
         })
     }
 
     /// Moves to the next row. Returns false if there is none. Waits like
     /// [`poll_first`](Self::poll_first).
-    fn poll_advance(&mut self, pager: &Pager) -> Poll<Result<bool>> {
+    fn poll_advance(&mut self, view: View<'_>) -> Poll<Result<bool>> {
         Poll::Ready(match self {
-            Self::Table { .. } => return self.position().poll_advance(pager),
-            Self::Index { .. } => self.index_position().0.advance(pager),
+            Self::Table { .. } => return self.position().poll_advance(view),
+            Self::Index { .. } => return self.index_position().poll_advance(view),
             Self::List { rows, current } => {
                 *current += 1;
                 Ok(*current < rows.len())
@@ -395,9 +486,7 @@ impl Cursor {
     fn record(&mut self) -> Result<(Payload<'_>, &mut CurrentRecord)> {
         let (payload, record) = match self {
             Self::Table { position, record } => (position.payload()?, record),
-            Self::Index {
-                position, record, ..
-            } => (position.payload()?, record),
+            Self::Index { position, record } => (position.payload()?, record),
             Self::Sorter { sorter, record } => (sorter.record().map(Payload::complete), record),
             Self::List { .. } => panic!("this instruction needs records"),
         };
@@ -425,13 +514,10 @@ impl Cursor {
     /// Compares the current entry of an index with a key.
     fn compare(&mut self, pager: &Pager, key: &[Value]) -> Result<Ordering> {
         match self {
-            Self::Index {
-                position,
-                order,
-                record,
-            } => {
+            Self::Index { position, record } => {
                 let payload = position.payload()?.ok_or_else(|| NO_ROW)?;
-                order.compare(record.values(pager, &payload)?, key)
+                let values = record.values(pager, &payload)?;
+                position.order().compare(values, key)
             }
             _ => panic!("this instruction needs an index"),
         }
@@ -457,6 +543,18 @@ impl Machine {
             changed_rows: 0,
             undo: Undo::Statement,
             program,
+        }
+    }
+
+    /// Runs until the end, and returns the number of changed rows.
+    fn run_to_end(&mut self, access: &mut Access<'_>) -> Result<u64> {
+        loop {
+            match self.run(access) {
+                Poll::Ready(Ok(Some(_))) => {} // nobody wants the rows
+                Poll::Ready(Ok(None)) => return Ok(self.changed_rows),
+                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Pending => access.pager().wait(),
+            }
         }
     }
 
@@ -491,7 +589,7 @@ impl Machine {
                 }
                 Insn::OpenWrite { cursor, root } => {
                     debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
-                    access.pager_mut().begin_write()?;
+                    access.begin_write()?;
                     self.cursors.push(Cursor::table(*root));
                 }
                 Insn::OpenIndex {
@@ -557,12 +655,12 @@ impl Machine {
                         .push(access.pager(), key, row)?;
                 }
                 Insn::Rewind { cursor, if_empty } => {
-                    if !ready!(self.cursors[*cursor].poll_first(access.pager()))? {
+                    if !ready!(self.cursors[*cursor].poll_first(access.view()))? {
                         jump = Some(*if_empty);
                     }
                 }
                 Insn::Next { cursor, if_more } => {
-                    if ready!(self.cursors[*cursor].poll_advance(access.pager()))? {
+                    if ready!(self.cursors[*cursor].poll_advance(access.view()))? {
                         jump = Some(*if_more);
                     }
                 }
@@ -574,7 +672,7 @@ impl Machine {
                     let rowid = registers[*rowid].to_integer();
                     if !self.cursors[*cursor]
                         .position()
-                        .seek(access.pager(), rowid)?
+                        .seek(access.view(), rowid)?
                     {
                         jump = Some(*if_missing);
                     }
@@ -587,7 +685,7 @@ impl Machine {
                 } => {
                     let position = self.cursors[*cursor].position();
                     if let Some(rowid) = first_rowid(&registers[*rowid], *after) {
-                        position.seek(access.pager(), rowid)?;
+                        position.seek(access.view(), rowid)?;
                     } else {
                         position.reset();
                     }
@@ -602,8 +700,8 @@ impl Machine {
                     if_none,
                 } => {
                     let key = values_of(registers, key);
-                    let (position, order) = self.cursors[*cursor].index_position();
-                    if !position.seek(access.pager(), order, &key, *after)? {
+                    let position = self.cursors[*cursor].index_position();
+                    if !position.seek(access.view(), &key, *after)? {
                         jump = Some(*if_none);
                     }
                 }
@@ -622,7 +720,7 @@ impl Machine {
                 Insn::FollowIndex { index, table } => {
                     let rowid = self.cursors[*index].rowid(access.pager())?;
                     let position = self.cursors[*table].position();
-                    if !position.seek(access.pager(), rowid)? {
+                    if !position.seek(access.view(), rowid)? {
                         return Poll::Ready(Err(WRONG_INDEX));
                     }
                 }
@@ -796,7 +894,7 @@ impl Machine {
 
                 Insn::NewRowid { cursor, dest } => {
                     let position = self.cursors[*cursor].position();
-                    registers[*dest] = Value::Integer(new_rowid(position, access.pager())?);
+                    registers[*dest] = Value::Integer(new_rowid(position, access.view())?);
                 }
                 Insn::ApplyAffinity { start, affinities } => {
                     for (reg, affinity) in registers[*start..].iter_mut().zip(affinities) {
@@ -833,7 +931,7 @@ impl Machine {
                     let rowid = registers[*rowid].to_integer();
                     let record = record::encode(&registers[*start..start + count]);
                     let root = leave_tree(&mut self.cursors, *cursor);
-                    btree::insert(access.pager_mut(), root, rowid, &record)?;
+                    access.insert(root, rowid, record)?;
                     self.changed_rows += u64::from(*is_counted);
                 }
                 Insn::Delete {
@@ -843,7 +941,7 @@ impl Machine {
                 } => {
                     let rowid = registers[*rowid].to_integer();
                     let root = leave_tree(&mut self.cursors, *cursor);
-                    let found = btree::delete(access.pager_mut(), root, rowid)?;
+                    let found = access.delete(root, rowid)?;
                     self.changed_rows += u64::from(found && *is_counted);
                 }
                 Insn::JumpIfUnique {
@@ -853,10 +951,13 @@ impl Machine {
                 } => {
                     let key = values_of(registers, key);
                     let cursor = &mut self.cursors[*cursor];
-                    let (position, order) = cursor.index_position();
+                    let position = cursor.index_position();
+                    if let Access::Versions(_, transaction) = access {
+                        transaction.set_unique(position.root());
+                    }
                     // NULL is not equal to anything, and not even to another NULL.
                     if key.contains(&Value::Null)
-                        || !position.seek(access.pager(), order, &key, false)?
+                        || !position.seek(access.view(), &key, false)?
                         || cursor.compare(access.pager(), &key)?.is_ne()
                     {
                         jump = Some(*target);
@@ -865,8 +966,8 @@ impl Machine {
                 Insn::IndexInsert { cursor, entry } => {
                     let entry = values_of(registers, entry);
                     let root = leave_tree(&mut self.cursors, *cursor);
-                    let (_, order) = self.cursors[*cursor].index_position();
-                    btree::insert_entry(access.pager_mut(), root, order, &entry)?;
+                    let order = self.cursors[*cursor].index_position().order();
+                    access.insert_entry(root, order, &entry)?;
                 }
                 Insn::FillIndex {
                     cursor,
@@ -875,13 +976,13 @@ impl Machine {
                 } => {
                     let root = leave_tree(&mut self.cursors, *cursor);
                     let entries = self.cursors[*sorter].sorter();
-                    fill_index(access.pager_mut(), root, entries, conflict.as_deref())?;
+                    fill_index(access.pages(), root, entries, conflict.as_deref())?;
                 }
                 Insn::IndexDelete { cursor, entry } => {
                     let entry = values_of(registers, entry);
                     let root = leave_tree(&mut self.cursors, *cursor);
-                    let (_, order) = self.cursors[*cursor].index_position();
-                    if !btree::delete_entry(access.pager_mut(), root, order, &entry)? {
+                    let order = self.cursors[*cursor].index_position().order();
+                    if !access.delete_entry(root, order, &entry)? {
                         return Poll::Ready(Err(WRONG_INDEX));
                     }
                 }
@@ -892,8 +993,8 @@ impl Machine {
                 } => {
                     debug_assert_eq!(*cursor, self.cursors.len(), "cursors open in order");
                     let root = match order {
-                        None => btree::create(access.pager_mut())?,
-                        Some(_) => btree::create_index(access.pager_mut())?,
+                        None => btree::create(access.pages())?,
+                        Some(_) => btree::create_index(access.pages())?,
                     };
                     self.cursors.push(match order {
                         None => Cursor::table(root),
@@ -901,12 +1002,12 @@ impl Machine {
                     });
                     registers[*dest] = Value::Integer(root.get().into());
                 }
-                Insn::DropTree { root } => btree::drop_index(access.pager_mut(), *root)?,
+                Insn::DropTree { root } => btree::drop_index(access.pages(), *root)?,
                 Insn::Statistics { cursor, dest } => {
-                    let statistics = statistics(&mut self.cursors[*cursor], access.pager())?;
+                    let statistics = statistics(&mut self.cursors[*cursor], access.view())?;
                     registers[*dest] = statistics.map_or(Value::Null, Value::Text);
                 }
-                Insn::ChangeSchema => access.pager_mut().mark_schema_changed()?,
+                Insn::ChangeSchema => access.pages().mark_schema_changed()?,
                 Insn::Fail { message, undo } => {
                     self.undo = *undo;
                     return Poll::Ready(Err(Error::Constraint(message.clone())));
@@ -995,16 +1096,17 @@ fn fill_index(
 }
 
 /// Counts the entries, and how many different keys there are for each number of columns.
-fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
+fn statistics(cursor: &mut Cursor, view: View<'_>) -> Result<Option<String>> {
+    let pager = view.pager;
     let columns = match cursor {
-        Cursor::Index { order, .. } => order.columns.len(),
+        Cursor::Index { position, .. } => position.order().columns.len(),
         _ => 0, // only the number of rows matters
     };
     let mut rows: u64 = 0;
     // The first entry is always different from the one before it.
     let mut different = vec![1; columns];
     let mut previous = Vec::new();
-    let mut found = pager.wait_for(|| cursor.poll_first(pager))?;
+    let mut found = pager.wait_for(|| cursor.poll_first(view))?;
     while found {
         rows += 1;
         if columns > 0 {
@@ -1018,7 +1120,7 @@ fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
                 return Err(Error::Corrupt("an index entry has too few values"));
             }
         }
-        found = pager.wait_for(|| cursor.poll_advance(pager))?;
+        found = pager.wait_for(|| cursor.poll_advance(view))?;
     }
     if rows == 0 {
         return Ok(None);
@@ -1036,23 +1138,20 @@ fn statistics(cursor: &mut Cursor, pager: &Pager) -> Result<Option<String>> {
 }
 
 /// Finds a rowid that no row has.
-fn new_rowid(position: &mut Position, pager: &Pager) -> Result<i64> {
+fn new_rowid(position: &mut Merged<Position>, view: View<'_>) -> Result<i64> {
     const ATTEMPTS: usize = 100;
-    let largest = if position.last(pager)? {
-        position.rowid()
-    } else {
-        None
+    let largest = position.largest_in_tree(view.pager)?;
+    let next = match view.transaction {
+        Some(transaction) => transaction.new_rowid(position.root(), largest),
+        None => largest.map_or(Some(1), |largest| largest.checked_add(1)),
     };
-    let Some(largest) = largest else {
-        return Ok(1);
-    };
-    if let Some(next) = largest.checked_add(1) {
+    if let Some(next) = next {
         return Ok(next);
     }
     // The largest possible rowid is in use, so SQLite looks for a gap at random places.
     for _ in 0..ATTEMPTS {
-        let rowid = (pager.random() >> 2).cast_signed() + 1;
-        if !position.seek(pager, rowid)? {
+        let rowid = (view.pager.random() >> 2).cast_signed() + 1;
+        if !position.seek(view, rowid)? {
             return Ok(rowid);
         }
     }

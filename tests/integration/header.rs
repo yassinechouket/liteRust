@@ -107,6 +107,7 @@ fn fields_match_the_pragmas_of_sqlite() {
         let journal = match header.journal_mode {
             JournalMode::Rollback => "delete",
             JournalMode::Wal => "wal",
+            JournalMode::Versions => unreachable!("SQLite does not have this mode"),
         };
         assert_eq!(journal, pragma::<String>(&conn, "journal_mode"), "{name}");
     }
