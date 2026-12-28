@@ -1,6 +1,6 @@
 //! Many transactions that write at the same time.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::mem;
@@ -754,7 +754,7 @@ fn of_two_stores_that_start_together_only_one_works() {
     let theirs = Rc::new(OnceCell::new());
     let their_place = Rc::clone(&theirs);
     let their_disk = disk.clone();
-    ours.run_before_lock(FileName::Lock, Lock::Shared, move || {
+    ours.run_before_lock(FileName::StoreLock, Lock::Shared, move || {
         let mut db = open_disk(their_disk, Some(&Arc::default())).unwrap();
         db.execute("UPDATE accounts SET money = 7 WHERE id = 1")
             .unwrap();
@@ -905,17 +905,15 @@ fn only_the_last_connection_empties_the_logs() {
     a.execute("BEGIN IMMEDIATE; UPDATE accounts SET money = 0; COMMIT")
         .unwrap();
     let before = disk.operations().len();
-    let has_locked = Rc::new(Cell::new(false));
-    let note_lock = {
-        let has_locked = Rc::clone(&has_locked);
-        move || has_locked.set(true)
-    };
-    disk.run_before_lock(FileName::Lock, Lock::Exclusive, note_lock);
+    let times_locked = || disk.times_created(FileName::Lock);
+    let times_before = times_locked();
     drop(a);
     assert_eq!(disk.operations()[before..], []);
+    assert_eq!(times_locked(), times_before);
     drop(b);
     assert_eq!(disk.log_bytes(), []);
-    assert!(!has_locked.get());
+    // One is for the header, and one for the checkpoint. The pager does not need another one.
+    assert_eq!(times_locked(), times_before + 2);
 }
 
 /// A query that never ends keeps its old pages. They do not fit to a transaction that starts now.

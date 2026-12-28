@@ -3,6 +3,11 @@
 //! The row log exists only while a store is open. The header of the database then has the mode
 //! [`JournalMode::Versions`], so nobody reads the B-trees without the log. After a crash, the next
 //! connection finds this mode, and moves the changes from the log into the B-trees.
+//!
+//! SQLite cannot read a file with this mode. But it can open and close it, and then it moves the
+//! page log into the database, as far as it knows this log. If we wrote a new transaction there in
+//! the meantime, it would be lost. So the store changes the B-trees only if no SQLite has the file
+//! open. Until then, the changes are safe in the row log.
 
 use std::cell::RefCell;
 use std::io;
@@ -190,7 +195,8 @@ impl Connection {
         }
     }
 
-    /// Moves all changes into the B-trees. Returns false during an exclusive transaction.
+    /// Moves all changes into the B-trees. Returns false during an exclusive transaction, or if
+    /// another program has the files open.
     ///
     /// Other transactions can go on. They still have their snapshot of the old B-trees.
     pub(crate) fn checkpoint(&mut self, pager: &mut Pager) -> Result<bool> {
@@ -198,8 +204,10 @@ impl Connection {
             Err(Error::Locked) => return Ok(false),
             turn => turn?,
         };
-        merge(pager, self.log.as_mut(), &turn, JournalMode::Versions)?;
-        pager.checkpoint()
+        match merge(pager, self.log.as_mut(), &turn, JournalMode::Versions) {
+            Err(Error::Locked) => Ok(false),
+            result => result.and_then(|()| pager.checkpoint()),
+        }
     }
 
     fn has_large_log(&self) -> bool {

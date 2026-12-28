@@ -77,8 +77,9 @@ impl Database {
     /// `BEGIN` without this word starts a transaction that does not use the store. It can also
     /// change tables and indexes, but nobody else can commit before it ends.
     ///
-    /// Each thread needs its own connection. SQLite cannot open the file until the last one is
-    /// closed.
+    /// Each thread needs its own connection. SQLite cannot read the file until the last one is
+    /// closed. If SQLite has the file open at that moment, liteRust must open it once more later,
+    /// because the newest rows are still in the log of the store.
     ///
     /// # Errors
     ///
