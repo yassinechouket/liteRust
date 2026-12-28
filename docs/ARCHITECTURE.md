@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. Steps 1 to 11 are finished. SQL can join, group, and sort the rows of many tables, and a planner chooses the indexes and the order of the loops. A commit is safe against a crash. A table scan can give the thread back while it waits for the disk.
+This document describes the design that the steps in [PLAN.md](../PLAN.md) build toward. All 12 steps are finished. SQL can join, group, and sort the rows of many tables, and a planner chooses the indexes and the order of the loops. A commit is safe against a crash. A table scan can give the thread back while it waits for the disk. Many threads can change rows at the same time.
 
 ## Layers
 
@@ -27,6 +27,12 @@ Each layer calls only the layer below it.
                |  seek, next, insert, delete
                v
   +-------------------------------------------------------+
+  |  mvcc      new versions of rows, next to the B-trees  |  step 12, only with
+  |            conflicts, row log                         |  a version store
+  +-------------------------------------------------------+
+               |  the same, for everything that is not new
+               v
+  +-------------------------------------------------------+
   |  btree     keys and rows  ->  pages                   |  steps 2, 4, 9, 10
   +-------------------------------------------------------+
                |  read page N, change page N
@@ -46,7 +52,7 @@ Each layer calls only the layer below it.
      schema    the list of tables, read from sqlite_schema   step 2
      sorter    sorts rows in memory and in temporary files   step 10
                (used by vdbe, next to btree)
-     database  opens a file, runs queries and changes        steps 2, 6, 7
+     database  opens a file, runs queries and changes        steps 2, 6, 7, 12
 ```
 
 ## What each boundary hides
@@ -58,6 +64,7 @@ A layer is useful when the layer above it can forget something.
 | `io` | Which operating system runs, and whether the file and the time are real |
 | `pager` | Where a page is now: in the cache, in the log, or in the database file |
 | `btree` | That pages exist. It sees sorted keys and rows |
+| `mvcc` | Whether a row is in the B-tree or only in memory, and that others change rows too |
 | `sorter` | Whether the rows fit into memory, and every rule about their order |
 | `vdbe` | How a cursor moves. It sees registers and jumps |
 | `compile` | How SQL was written. It sees a tree |
@@ -71,6 +78,8 @@ The machine is in `vdbe`. For a query, `vdbe::Rows` is an iterator around it. Th
 The sorter has two parts. `sorter::key` encodes a key so that a comparison of bytes gives the order of the query. `sorter::merge` writes sorted runs to a temporary file, and merges them. The sorter does not use the pager, because its rows are not part of the database.
 
 The B-tree has four parts of its own. `btree::write` changes rows, `btree::index` reads and changes index trees, and `btree::balance` splits and merges the pages of both kinds. `btree::load` builds a new index from sorted entries. After an error, they call `Pager::undo`, so a half-finished split is never committed.
+
+The version store has five parts. `mvcc` itself has the versions, the clock, and the search for conflicts. `mvcc::cursor` merges a B-tree with the new versions, and every cursor of the machine goes through it. Without a store, it only calls the B-tree. `mvcc::key` turns rowids and index entries into keys that can be compared as bytes. `mvcc::log` knows the layout of the row log. `mvcc::connection` does the work with the files, and it is the only part that several connections must do in turns.
 
 The pager has four parts. `pager::cache` holds pages in memory and evicts unchanged ones. `pager::freelist` allocates and frees pages. `pager::wal` finds the newest version of a page in the log, and adds new ones. `pager::transaction` decides who may read and write, and holds the locks. The layout of the log is in `format::wal`.
 
@@ -91,6 +100,25 @@ Each of them keeps its place between two calls. Everything else calls `Pager::wa
 
 A file of the operating system still reads at once, so its queries never return `Pending`. `io::SimulatedDisk` reads in the background, with a clock that is only a number. The disk is also the source of all random numbers. So a simulation with the same seed always gives the same events. [Lesson 11](lessons/11-async-io-and-simulation.md) explains both.
 
+## Many writers
+
+A `VersionStore` is shared by all connections that were opened with `Database::open_shared`. It is the only thing that they share, and it can be used by many threads. Each connection still has its own pager.
+
+```text
+  thread 1             thread 2             thread 3
+  Database             Database             Database
+  Transaction          Transaction          Transaction        own changes
+  Pager                Pager                Pager              own cache, own snapshot
+     └────────────────────┼────────────────────┘
+                     VersionStore                              one Mutex, one Condvar
+```
+
+`BEGIN CONCURRENT` gives a transaction a start time. It sees all commits up to this time, and its own changes. `COMMIT` fails with `Error::Conflict` if somebody else has changed one of the same rows since then.
+
+A plain `BEGIN`, and each statement that changes tables or indexes, works with the B-trees directly. Meanwhile, others can read, but their `COMMIT` returns `Error::Locked`.
+
+The rows of the store move into the B-trees when the row log is larger than 1 MB, before a transaction that works with the B-trees directly, and when the last connection closes. [Lesson 12](lessons/12-concurrent-writers.md) explains all of this.
+
 ## Files and locks
 
 `io::Disk` opens the files that belong to one database:
@@ -100,10 +128,13 @@ A file of the operating system still reads at once, so its queries never return 
 | `file.db` | The pages as they were at the last checkpoint |
 | `file.db-wal` | The log, with every page that has changed since then |
 | `file.db-shm` | Nothing. A writer locks this file, so there is only one at a time |
+| `file.db-log` | The row log, with every row that is in the version store and not in the pages yet. It is empty or missing if no store is open |
 | `file.db-journal` | Old pages of a transaction that SQLite did not finish. We only look whether it is there |
 | a temporary file | Sorted runs of a query that does not fit into memory. It has a random name in the directory for temporary files, and disappears with the query |
 
 A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-shm`. A checkpoint needs both files for itself, because it changes the database file, and empties the log at the end. The first commit to a database with a rollback journal also needs both, because SQLite does not notice a new log while it reads. [Lesson 8](lessons/08-transactions-and-recovery.md) explains why this is enough.
+
+All connections of one version store together count as one writer. Each of them has a shared lock on `file.db-shm` as long as it is open, so nobody else can become the writer. The byte for the journal mode in the header is then 254, so SQLite does not open the file.
 
 ## Core types
 
@@ -137,6 +168,12 @@ enum PageKind {
 	IndexLeaf,
 	TableInterior { right_child: PageNo },
 	IndexInterior { right_child: PageNo },
+}
+
+/// One version of a row in the version store. It ends when the next one begins.
+struct Version {
+	begin: u64,
+	change: Change,
 }
 
 /// One bytecode instruction. Each opcode has its own named operands,
@@ -197,6 +234,16 @@ Between steps 2 and 3, the connection takes the lock for writing. Between `BEGIN
 
 [Lesson 7](lessons/07-change-data-with-sql.md) explains why there are two loops.
 
+### With a version store
+
+The program is the same, but the steps from 4 on are different:
+
+1. The new rows and index entries go into a map that belongs to the transaction. No page changes, and there is no lock.
+2. At `COMMIT`, the store compares the changed rows with the versions of the others. If somebody was faster, the changes are gone.
+3. The changes become new versions, and go into the queue for the row log.
+4. One of the waiting threads writes the whole queue, and waits for the disk once.
+5. Later, all new rows go into the B-trees in one commit, as in steps 4 to 6 above.
+
 ## Map to the Turso source
 
 Use this table to compare each module with the original. The sizes are lines of Rust, including tests inside the file, at Turso commit [`8f48234`](https://github.com/tursodatabase/turso/tree/8f48234efdc304a38ef53735082b6666cbe9221c).
@@ -215,7 +262,9 @@ Use this table to compare each module with the original. The sizes are lines of 
 | `compile::plan` | `core/translate/optimizer/` | many files |
 | `io` | `core/io/` | many files |
 | `io::SimulatedDisk` | `testing/simulator/`, `core/io/memory_yield.rs` | many files |
-| MVCC | `core/mvcc/` | many files |
+| `mvcc` | `core/mvcc/database/mod.rs` | 11,794 |
+| `mvcc::cursor` | `core/mvcc/cursor.rs` | 2,666 |
+| `mvcc::log` | `core/mvcc/persistent_storage/logical_log.rs` | 8,210 |
 
 To check a size, clone Turso, check out that commit, and run `wc -l` on the file.
 
@@ -224,3 +273,4 @@ To check a size, clone Turso, check out that commit, and run `wc -l` on the file
 - **I/O.** In Turso, storage functions return `IOResult`, which is either `Done(value)` or `IO(completion)`. The caller waits and calls again, so each function must save its progress in a state machine. liteRust does this only for the scan of a table, with `Poll` from the standard library. Everything else blocks, because the algorithms are easier to read that way.
 - **Balancing.** Turso has a fast path, `balance_quick`, for rows appended at the end of a table. liteRust starts with the general algorithm only.
 - **Concurrency.** Turso shares the index of the log between its connections. In liteRust, each connection builds its own index from the log file, so many processes work without extra code. This is slower when the log is long.
+- **MVCC.** In Turso, `PRAGMA journal_mode = mvcc` is a property of the database, and `CREATE TABLE` also works in a concurrent transaction. In liteRust, the program chooses it when it opens the file, and a change of the schema needs the database for itself.

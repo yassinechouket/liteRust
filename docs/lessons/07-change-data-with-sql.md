@@ -264,14 +264,14 @@ SQLite allows this program, and its manual says that the result is undefined. Wi
 
 **Borrow late.** In step 6, each cursor held a reference to the pager. A cursor that only reads would then block all writes. Now a cursor is only a place: a root page, a path, and a rowid. The pager comes as an argument with each call:
 
-```rust
+```rust,ignore
 enum Access<'a> {
 	Read(&'a Pager),
 	Write(&'a mut Pager),
 }
 ```
 
-The machine is the same for both. `Rows` lends it a `Read`, and `execute` lends it a `Write`.
+The machine is the same for both. `Rows` lends it a `Read`, and `execute` lends it a `Write`. In [lesson 12](12-concurrent-writers.md), `Write` gets the name `Pages`, and there is a third kind for changes that stay in memory.
 
 **An enum for two kinds of cursors.** `Rewind`, `Next`, and `Column` work on tables and on lists. So `INSERT ... SELECT` needs no special loop.
 
