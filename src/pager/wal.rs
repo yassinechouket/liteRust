@@ -12,16 +12,23 @@
 //!
 //! Frame 5 is not in the index, because its transaction has no end. Page 4 is still the one in
 //! the database.
+//!
+//! When all frames are in the database, SQLite writes the next ones over them, from the start of
+//! the log. It first asks its own readers, but it does not know about ours. So after each page that
+//! we read, we look whether the log still has the same header, and we check the bytes of the page.
+//! After a new start, the database file has our version of the page, and on Windows, SQLite cannot
+//! change this file while we are reading.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
+use std::rc::Rc;
 
 use super::Page;
-use crate::Result;
 use crate::format::header::PageSize;
 use crate::format::page::PageNo;
 use crate::format::wal::{Checksum, FRAME_HEADER_LEN, HEADER_LEN, WalHeader};
 use crate::io::{Completion, File};
+use crate::{Error, Result};
 
 /// The log as one transaction sees it.
 ///
@@ -33,13 +40,38 @@ pub(super) struct Wal {
     file: Option<Box<dyn File>>,
     /// Whether the name of the file survives a power failure.
     has_safe_name: bool,
-    /// Whether everybody who empties or deletes the log knows all of our frames, and copies them.
-    is_known_to_all: bool,
+    known: Known,
     /// The header, or `None` if the log has no valid data.
     header: Option<WalHeader>,
     end: End,
     /// The newest frame of each page.
-    index: HashMap<PageNo, u64>,
+    index: HashMap<PageNo, Place>,
+}
+
+/// Whether SQLite knows all of our frames.
+///
+/// While it has the log open, it keeps a list of the frames in the `-shm` file. If somebody kills
+/// it in the middle of a commit, we can read this commit, but it is not in the list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Known {
+    /// Our last commit is perhaps not in the list. SQLite can write another one over it, or delete
+    /// the log without copying it.
+    #[default]
+    No,
+    /// All frames are in the list. SQLite writes over them only after it has copied all of them.
+    Listed,
+    /// There is no list, so whoever opens the log next must read all of our frames.
+    ToAll,
+}
+
+/// One frame of the log.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    frame: u64,
+    /// The checksum of the log up to the start of the page.
+    start: Checksum,
+    /// The checksum up to the end of the page.
+    end: Checksum,
 }
 
 /// The place after the last complete transaction.
@@ -60,10 +92,24 @@ pub(super) struct Look {
     is_continued: bool,
     end: End,
     /// The pages of all new transactions, from the oldest to the newest.
-    new_frames: Vec<(PageNo, u64)>,
+    new_frames: Vec<(PageNo, Place)>,
+    known: Known,
 }
 
 impl Look {
+    /// Notes that SQLite has a list of the frames that ends with this checksum.
+    ///
+    /// `None` means that we could not read it.
+    pub(super) fn set_list(&mut self, last: Option<Checksum>) {
+        let is_listed = last == Some(self.end.checksum);
+        self.known = if is_listed { Known::Listed } else { Known::No };
+    }
+
+    /// Notes that SQLite has no list of the frames.
+    pub(super) fn set_no_list(&mut self) {
+        self.known = Known::ToAll;
+    }
+
     /// Returns true if the log still starts with all the frames that we know.
     pub(super) fn is_continued(&self) -> bool {
         self.is_continued
@@ -110,50 +156,46 @@ impl Wal {
         self.has_safe_name
     }
 
-    /// Notes whether others know all the frames that we know, or will read them.
-    pub(super) fn set_known_to_all(&mut self, is_known: bool) {
-        self.is_known_to_all = is_known;
-    }
-
     /// Returns true if nobody deletes the log before our frames are in the database file.
     pub(super) fn is_known_to_all(&self) -> bool {
-        self.is_known_to_all
+        self.known == Known::ToAll
     }
 
-    /// Forgets all frames, so that the next [`look`](Self::look) reads the whole log.
-    ///
-    /// Usually, it checks only our last frame. But a shorter commit can replace the frames before.
-    pub(super) fn forget(&mut self) {
-        self.index.clear();
-        self.header = None;
-        self.end = End::default();
+    /// Returns true if nobody has started the log again since this look.
+    pub(super) fn is_current(&mut self, look: &Look) -> Result<bool> {
+        Ok(self.read_header()? == look.header)
+    }
+
+    fn read_header(&mut self) -> Result<Option<WalHeader>> {
+        let mut bytes = [0; HEADER_LEN];
+        if let Some(file) = &mut self.file
+            && read(file.as_mut(), 0, &mut bytes)?
+        {
+            return WalHeader::parse(&bytes);
+        }
+        Ok(None)
     }
 
     /// Compares the log file with what we know, without using the result yet.
     pub(super) fn look(&mut self) -> Result<Look> {
-        let mut header = None;
+        let header = self.read_header()?;
         let mut end = End::default();
         let mut is_continued = false;
-        if let Some(file) = &mut self.file {
-            let mut bytes = [0; HEADER_LEN];
-            if read(file.as_mut(), 0, &mut bytes)? {
-                header = WalHeader::parse(&bytes)?;
-            }
-            if let Some(header) = &header {
-                is_continued = self.header.as_ref() == Some(header)
-                    && still_has_last_frame(self.end, header, file.as_mut())?;
-                end = if is_continued {
-                    self.end
-                } else {
-                    End {
-                        checksum: header.to_bytes().1,
-                        ..End::default()
-                    }
-                };
-            }
-        }
         let mut new_frames = Vec::new();
         if let (Some(file), Some(header)) = (&mut self.file, &header) {
+            // The last frame is not enough if SQLite does not know our last commit. A shorter one
+            // can have replaced only the frames before.
+            is_continued = self.header.as_ref() == Some(header)
+                && self.known != Known::No
+                && still_has_last_frame(self.end, header, file.as_mut())?;
+            end = if is_continued {
+                self.end
+            } else {
+                End {
+                    checksum: header.to_bytes().1,
+                    ..End::default()
+                }
+            };
             end = find_transactions(file.as_mut(), header, end, &mut new_frames)?;
         }
         Ok(Look {
@@ -162,6 +204,7 @@ impl Wal {
             header,
             end,
             new_frames,
+            known: self.known,
         })
     }
 
@@ -174,35 +217,73 @@ impl Wal {
         }
         self.header = look.header;
         self.end = look.end;
+        self.known = look.known;
         let changed = look.new_frames.iter().map(|(page, _)| *page).collect();
         self.index.extend(look.new_frames);
         // Without a log, nothing shows whether somebody has changed the database.
         (look.is_continued && self.header.is_some()).then_some(changed)
     }
 
-    /// Fills `bytes` with a page, from the byte `skip` on. Returns false if the log lacks it.
-    pub(super) fn read_page(
-        &mut self,
-        page: PageNo,
-        skip: usize,
-        bytes: &mut [u8],
-    ) -> Result<bool> {
-        let (Some(file), Some(header)) = (&mut self.file, &self.header) else {
-            return Ok(false);
+    /// Reads a page with its reserved bytes. Returns `None` if the log lacks it.
+    pub(super) fn read_page(&mut self, page: PageNo) -> Result<Option<Page>> {
+        let Some((file, offset, len)) = self.find(page) else {
+            return Ok(None);
         };
-        let Some(&frame) = self.index.get(&page) else {
-            return Ok(false);
-        };
-        let page_start = header.frame_offset(frame) + FRAME_HEADER_LEN as u64;
-        file.read_at(page_start + skip as u64, bytes)?;
-        Ok(true)
+        let mut bytes: Page = vec![0; len].into();
+        let result = file.read_at(offset, Rc::make_mut(&mut bytes));
+        let result = result.map(|()| bytes);
+        let is_ours = self.check_read(page, &result)?;
+        Ok(if is_ours { Some(result?) } else { None })
     }
 
-    /// Starts to read the first `len` bytes of a page. Returns `None` if the log lacks it.
-    pub(super) fn start_read(&mut self, page: PageNo, len: usize) -> Option<Completion> {
-        let (file, header) = (self.file.as_mut()?, self.header.as_ref()?);
-        let page_start = header.frame_offset(*self.index.get(&page)?) + FRAME_HEADER_LEN as u64;
-        Some(file.start_read(page_start, len))
+    /// Starts to read a page with its reserved bytes. Returns `None` if the log lacks it.
+    ///
+    /// Call [`check_read`](Self::check_read) when the bytes are here.
+    pub(super) fn start_read(&mut self, page: PageNo) -> Option<Completion> {
+        let (file, offset, len) = self.find(page)?;
+        Some(file.start_read(offset, len))
+    }
+
+    /// Returns the file with a page, and where the page is.
+    fn find(&mut self, page: PageNo) -> Option<(&mut dyn File, u64, usize)> {
+        let (header, place) = (self.header.as_ref()?, self.index.get(&page)?);
+        let offset = header.frame_offset(place.frame) + FRAME_HEADER_LEN as u64;
+        let len = header.page_size.get() as usize;
+        Some((self.file.as_deref_mut()?, offset, len))
+    }
+
+    /// Checks that we have read our version of a page, and not a newer one or a half of it.
+    ///
+    /// If this returns false, SQLite has started the log again. Our version is then in the database
+    /// file, and the log lacks it from now on. For a page that is not in the log, this returns true.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Locked`] if nobody has our version of the page any more.
+    pub(super) fn check_read(&mut self, page: PageNo, result: &io::Result<Page>) -> Result<bool> {
+        let (Some(header), Some(place)) = (&self.header, self.index.get(&page)) else {
+            return Ok(true);
+        };
+        // We do not ask whether the header of the frame is as before. Some versions of SQLite write it
+        // before the page, and others after it.
+        let is_right = match result {
+            Ok(bytes) => place.start.add(header.byte_order, bytes) == place.end,
+            Err(_) => true, // if SQLite has cut the log, the old header is gone too
+        };
+        // A right checksum is not enough. It is a sum, so if a number becomes smaller and another
+        // one larger, it can stay the same. But a log that starts again gets a new header first.
+        let is_same_log = self.read_header()? == self.header;
+        if is_right && is_same_log {
+            return Ok(true);
+        }
+        // Only a new start proves that the database file has all of our pages. On Unix, it can
+        // already have newer ones, because SQLite does not see our lock.
+        if is_same_log || self.known != Known::Listed || !cfg!(windows) {
+            self.known = Known::No; // the next snapshot must not trust the frames that we know
+            return Err(Error::Locked);
+        }
+        self.index.remove(&page);
+        Ok(false)
     }
 
     /// Adds a transaction, and waits until it is on the disk.
@@ -253,9 +334,15 @@ impl Wal {
                 rest.copy_from_slice(reserved);
             }
             let commit = is_last.then_some(page_count);
-            end.checksum = header.seal_frame(&mut frame, *page, commit, end.checksum);
+            let before = end.checksum;
+            end.checksum = header.seal_frame(&mut frame, *page, commit, before);
             file.write_at(header.frame_offset(end.frames), &frame)?;
-            new_frames.push((*page, end.frames));
+            let place = Place {
+                frame: end.frames,
+                start: header.page_start(&frame, before),
+                end: end.checksum,
+            };
+            new_frames.push((*page, place));
             end.frames += 1;
         }
         file.sync()?;
@@ -263,7 +350,7 @@ impl Wal {
         end.page_count = Some(page_count);
         // A writer has a lock on the `-shm` file, and the file is empty. So SQLite has no list of
         // the frames now, and must read ours to make one.
-        self.is_known_to_all = true;
+        self.known = Known::ToAll;
         self.header = Some(header);
         self.end = end;
         self.index.extend(new_frames);
@@ -308,7 +395,9 @@ impl Wal {
     /// This does not wait for the disk. If the old log comes back after a crash, it has the same
     /// pages as the database.
     pub(super) fn clear(&mut self) -> Result<()> {
-        self.forget();
+        self.index.clear();
+        self.header = None;
+        self.end = End::default();
         if let Some(file) = &mut self.file {
             file.set_size(0)?;
         }
@@ -334,7 +423,7 @@ fn find_transactions(
     file: &mut dyn File,
     header: &WalHeader,
     mut end: End,
-    found: &mut Vec<(PageNo, u64)>,
+    found: &mut Vec<(PageNo, Place)>,
 ) -> Result<End> {
     let mut bytes = vec![0; header.frame_len()];
     let mut checksum = end.checksum;
@@ -344,8 +433,13 @@ fn find_transactions(
         let Some(opened) = header.open_frame(&bytes, checksum) else {
             break;
         };
+        let place = Place {
+            frame,
+            start: header.page_start(&bytes, checksum),
+            end: opened.checksum,
+        };
         checksum = opened.checksum;
-        found.push((opened.page, frame));
+        found.push((opened.page, place));
         frame += 1;
         if opened.commit.is_some() {
             complete = found.len();

@@ -127,7 +127,7 @@ The rows of the store move into the B-trees when the row log is larger than 1 MB
 |------|---------|
 | `file.db` | The pages as they were at the last checkpoint |
 | `file.db-wal` | The log, with every page that has changed since then |
-| `file.db-shm` | Nothing. A writer locks this file, so there is only one at a time |
+| `file.db-shm` | Nothing. A writer locks this file, so there is only one at a time. While SQLite has the database open, it keeps a list of the frames there |
 | `file.db-log` | The row log, with every row that is in the version store and not in the pages yet. It is empty or missing if no store is open |
 | `file.db-lock` | Nothing. The connections of a version store lock this file, so there is only one store at a time |
 | `file.db-journal` | Old pages of a transaction that SQLite did not finish. We only look whether it is there |
@@ -136,6 +136,8 @@ The rows of the store move into the B-trees when the row log is larger than 1 MB
 A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-shm`. A checkpoint needs both files for itself, because it changes the database file, and empties the log at the end. The first commit to a database with a rollback journal also needs both, because SQLite does not notice a new log while it reads. [Lesson 8](lessons/08-transactions-and-recovery.md) explains why this is enough.
 
 A connection keeps the log open between its transactions, but it has no lock then, so SQLite can delete the log. At the start of each transaction, liteRust compares the change counter in `file.db` with the newest one that it knows from the log. If the database is older, the log is still needed, and nobody has deleted it. Otherwise, liteRust looks for the log again. This works only if no SQLite had the log open when we read our newest commit, so liteRust also checks that `file.db-shm` is empty. [Lesson 12b](lessons/12b-faster-commits.md) explains this rule.
+
+If there is a list, SQLite can write over old frames of the log while liteRust is reading, because it does not know about our readers. So after each page that `pager::wal` reads from the log, it compares the header of the log and the checksum of the page with those of the snapshot. If SQLite has started the log again, the database file has the page as the snapshot needs it, and the query goes on there. If only the checksum is wrong, the query ends with "database is locked". [Lesson 8](lessons/08-transactions-and-recovery.md#when-sqlite-starts-the-log-again) explains why this works, and the two cases in which the query ends with an error: a commit that SQLite did not finish, and Linux and macOS.
 
 Each connection of a version store has a shared lock on `file.db-lock` as long as it is open, so nobody else can open a second store. The byte for the journal mode in the header is then 254, so SQLite and ordinary connections of liteRust do not read or write the file. But SQLite can still open and close it, and then it deletes `file.db-wal` and `file.db-shm`. For this reason, the store has a file of its own for its lock, and it locks `file.db-shm` too each time it changes the pages. [Lesson 12](lessons/12-concurrent-writers.md#a-lock-that-sqlite-cannot-delete) shows what happened without this.
 
