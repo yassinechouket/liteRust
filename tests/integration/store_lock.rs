@@ -205,8 +205,8 @@ fn the_store_does_not_write_after_a_gap() {
     assert_eq!(sqlite_number(&file.connect()).unwrap(), 2);
 }
 
-/// Rust allows a program to forget a query. The connection then stays at its old snapshot, so it
-/// must not clear the list, because this needs a new look at the log.
+/// Rust allows a program to forget a query. The connection then stays at its old snapshot, also when
+/// it clears the list of SQLite.
 #[test]
 fn a_forgotten_query_keeps_its_snapshot() {
     let file = TempDb::create("lock_forgotten", TABLE);
@@ -218,8 +218,7 @@ fn a_forgotten_query_keeps_its_snapshot() {
     // This does not read the page with the number, so it is only in the log and not in the cache.
     mem::forget(ours.query("SELECT name FROM sqlite_schema").unwrap());
     drop(visit(&file)); // on Windows, this leaves the list behind
-    let result = ours.execute("CREATE TABLE u(a)");
-    assert_eq!(result.is_err(), cfg!(windows), "{result:?}");
+    ours.execute("CREATE TABLE u(a)").unwrap();
     assert_eq!(number(&ours), 1);
     assert_eq!(number_after_a_crash(&file), 1);
 }

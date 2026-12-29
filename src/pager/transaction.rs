@@ -36,6 +36,7 @@ use super::wal::{self, Look};
 use super::{Condition, Pager, State, has_data, has_hot_journal};
 use crate::format::header::{self, DatabaseHeader, JournalMode};
 use crate::format::page::PageNo;
+use crate::format::wal::{Checksum, LIST_CHECKSUM};
 use crate::io::{File, FileName, Lock};
 use crate::{Error, Result};
 
@@ -227,8 +228,7 @@ impl Pager {
     fn lock_for_writing(&mut self) -> Result<Box<dyn File>> {
         let mut lock = self.lock_file(FileName::Lock, Lock::Exclusive)?;
         if lock.size()? > 0 {
-            let state = self.state.get_mut();
-            if !state.can_clean_up() {
+            if !self.state.get_mut().can_clean_up() {
                 return Err(Error::Unsupported(
                     "changing a database while SQLite uses it, or after a crash of SQLite",
                 ));
@@ -236,8 +236,6 @@ impl Pager {
             // The next SQLite could believe that the old list of frames is still complete. It would
             // then delete the log without our commit.
             lock.set_size(0)?;
-            // After a crash, SQLite can have written over a commit that we know.
-            state.wal.forget();
         }
         Ok(lock)
     }
@@ -468,17 +466,14 @@ impl State {
         Ok(())
     }
 
-    /// Returns true if we may empty the `-shm` file, and read the log again. We must have the lock.
+    /// Returns true if we may empty the `-shm` file. We must have the lock on it.
     ///
     /// If somebody is reading when SQLite closes, it leaves the file behind. On Windows, our lock
     /// shows that SQLite is gone, because it keeps a lock while it has the file open. But it closes
     /// this file before it deletes it. An ordinary writer is not reading yet, so it could now have
     /// the lock on a deleted file, and the next writer would lock a new one.
-    ///
-    /// An older snapshot of ours still needs the frames that it knows, so there must be none.
     fn can_clean_up(&self) -> bool {
-        let is_reading = self.in_transaction || self.readers > 0;
-        cfg!(windows) && self.store_lock.is_some() && !is_reading
+        cfg!(windows) && self.store_lock.is_some()
     }
 
     /// Like [`refresh`](Self::refresh), but an unfinished transaction of SQLite is an error.
@@ -530,6 +525,7 @@ impl State {
 
     /// Looks for new transactions in the log, and opens it again if somebody can have deleted it.
     fn look_at_log(&mut self) -> Result<Look> {
+        let mut can_keep_file = false;
         if self.wal.is_known_to_all() && self.wal.frames() > 0 && self.is_database_older()? {
             let look = self.wal.look()?;
             if look.is_unchanged() {
@@ -537,27 +533,40 @@ impl State {
             }
             // If the log does not continue, a failed commit was cut out of it. It can even be empty
             // now, and SQLite deletes an empty log without a change of the database.
-            if look.is_continued() {
-                self.check_who_knows_log()?;
+            can_keep_file = look.is_continued();
+        }
+        if !can_keep_file {
+            self.wal.set_file(self.disk.open(FileName::Log)?);
+        }
+        self.look_at_log_and_list()
+    }
+
+    /// Looks for new transactions, and finds out whether SQLite knows all of our frames.
+    fn look_at_log_and_list(&mut self) -> Result<Look> {
+        let mut list = self.disk.open(FileName::Lock)?;
+        loop {
+            let was_empty = is_empty(&mut list)?;
+            let mut look = self.wal.look()?;
+            if list.is_none() {
+                list = self.disk.open(FileName::Lock)?;
+            }
+            if let Some(list) = &mut list
+                && list.size()? > 0
+            {
+                let mut checksum = [0; 8];
+                // If somebody has locked the file, we cannot read it, and do not know the answer.
+                let is_there = list.read_at(LIST_CHECKSUM, &mut checksum).is_ok();
+                look.set_list(is_there.then(|| Checksum::from_memory(checksum)));
+            } else if was_empty {
+                look.set_no_list();
+            } else {
+                continue; // SQLite has stopped in the meantime, and can have written before
+            }
+            // If it has started the log again, we have perhaps read only a part of the old one.
+            if self.wal.is_current(&look)? {
                 return Ok(look);
             }
         }
-        self.wal.set_file(self.disk.open(FileName::Log)?);
-        let look = self.wal.look()?;
-        self.check_who_knows_log()?;
-        Ok(look)
-    }
-
-    /// Finds out whether SQLite will use all the frames that we have just read.
-    ///
-    /// While SQLite has the log open, it keeps a list of the frames in the `-shm` file. If it stops
-    /// in the middle of a commit, we can read this commit, but it is not in the list. The other
-    /// connections of SQLite then delete the log without copying it. But if there is no list now,
-    /// SQLite must read the whole log to make a new one.
-    fn check_who_knows_log(&mut self) -> Result<()> {
-        let has_list = has_data(self.disk.as_ref(), FileName::Lock)?;
-        self.wal.set_known_to_all(!has_list);
-        Ok(())
     }
 
     /// Returns true if the database file does not have the newest transaction that we know.
@@ -681,10 +690,11 @@ impl State {
         if file.size()? != file_len {
             file.set_size(file_len)?;
         }
-        let mut bytes = vec![0; page_size.get() as usize];
         for page in self.wal.pages() {
             // The database can become smaller, and the log can still have a page from before.
-            if page.get() <= page_count && self.wal.read_page(page, 0, &mut bytes)? {
+            if page.get() <= page_count
+                && let Some(bytes) = self.wal.read_page(page)?
+            {
                 file.write_at(page_size.offset_of(page), &bytes)?;
             }
         }
@@ -733,4 +743,11 @@ fn lock_for_reading(file: &mut dyn File) -> Result<()> {
         thread::sleep(Duration::from_millis(1));
     }
     Ok(())
+}
+
+fn is_empty(file: &mut Option<Box<dyn File>>) -> Result<bool> {
+    Ok(match file {
+        Some(file) => file.size()? == 0,
+        None => true,
+    })
 }

@@ -20,6 +20,9 @@ pub const HEADER_LEN: usize = 32;
 /// The length of a frame header in bytes.
 pub const FRAME_HEADER_LEN: usize = 24;
 
+/// Where the `-shm` file has the checksum of the last frame that SQLite knows.
+pub(crate) const LIST_CHECKSUM: u64 = 24;
+
 /// The first four bytes. The last bit says how the checksums read the pages.
 const MAGIC: u32 = 0x377f_0682;
 
@@ -54,6 +57,15 @@ impl Checksum {
 
     pub(crate) fn from_bytes(bytes: [u8; 8]) -> Self {
         Self(read_u32(&bytes, 0), read_u32(&bytes, 4))
+    }
+
+    /// Reads a checksum from the `-shm` file, which has the numbers as they are in memory.
+    pub(crate) fn from_memory(bytes: [u8; 8]) -> Self {
+        let (numbers, _) = bytes.as_chunks();
+        Self(
+            u32::from_ne_bytes(numbers[0]),
+            u32::from_ne_bytes(numbers[1]),
+        )
     }
 
     pub(crate) fn read(bytes: &[u8], at: usize) -> Self {
@@ -192,9 +204,14 @@ impl WalHeader {
 
     /// The checksum leaves out the salt, which is compared, and the checksum itself.
     fn frame_checksum(&self, frame: &[u8], before: Checksum) -> Checksum {
-        before
-            .add(self.byte_order, &frame[..8])
+        self.page_start(frame, before)
             .add(self.byte_order, &frame[FRAME_HEADER_LEN..])
+    }
+
+    /// Returns the checksum up to the page in a frame. If you add the page, you get the one of the
+    /// whole frame.
+    pub(crate) fn page_start(&self, frame: &[u8], before: Checksum) -> Checksum {
+        before.add(self.byte_order, &frame[..8])
     }
 }
 

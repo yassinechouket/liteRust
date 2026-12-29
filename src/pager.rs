@@ -266,17 +266,24 @@ impl Pager {
         let read = state.reads.remove(&number).unwrap_or_else(|| {
             state.stats.misses += 1;
             let offset = self.header.get().page_size.offset_of(number);
-            let from_log = state.wal.start_read(number, self.page_len());
+            let from_log = state.wal.start_read(number);
             from_log.unwrap_or_else(|| state.file.start_read(offset, self.page_len()))
         });
         let Poll::Ready(result) = read.poll() else {
             state.reads.insert(number, read);
             return Poll::Pending;
         };
-        let page = result.map_err(|err| match err.kind() {
+        if !state.wal.check_read(number, &result)? {
+            drop(state);
+            return self.poll_page(number);
+        }
+        let mut page = result.map_err(|err| match err.kind() {
             ErrorKind::UnexpectedEof => Error::Corrupt("the file ends inside a page"),
             _ => Error::Io(err),
         })?;
+        if page.len() > self.page_len() {
+            page = page[..self.page_len()].into(); // the log has the reserved bytes too
+        }
         state.cache.insert(number, Rc::clone(&page));
         Poll::Ready(Ok(page))
     }
@@ -388,7 +395,9 @@ impl State {
             ));
         }
         let mut start = [0; header::LEN];
-        if !self.wal.read_page(PageNo::FIRST, 0, &mut start)? {
+        if let Some(page) = self.wal.read_page(PageNo::FIRST)? {
+            start.copy_from_slice(&page[..header::LEN]);
+        } else {
             self.file
                 .read_at(0, &mut start)
                 .map_err(|err| match err.kind() {
@@ -417,7 +426,9 @@ impl State {
     fn read_reserved(&mut self, header: &DatabaseHeader, number: PageNo) -> Result<Vec<u8>> {
         let mut bytes = vec![0; header.reserved_space.into()];
         let page_len = header.page_size.get() as usize - bytes.len();
-        if !self.wal.read_page(number, page_len, &mut bytes)? {
+        if let Some(page) = self.wal.read_page(number)? {
+            bytes.copy_from_slice(&page[page_len..]);
+        } else {
             let offset = header.page_size.offset_of(number) + page_len as u64;
             match self.file.read_at(offset, &mut bytes) {
                 Err(err) if err.kind() != ErrorKind::UnexpectedEof => return Err(err.into()),

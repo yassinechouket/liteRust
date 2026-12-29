@@ -16,6 +16,7 @@ use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{Connection, Params};
 
 /// A database file that is deleted when the test ends.
+#[derive(Debug)]
 pub struct TempDb(PathBuf);
 
 impl TempDb {

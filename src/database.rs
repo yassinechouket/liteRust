@@ -23,8 +23,8 @@ use crate::{Error, Result};
 /// state from its start, even if another connection commits while the query runs.
 ///
 /// Do not use the same file with SQLite at the same time. On Windows, only one of them can write,
-/// but SQLite can overwrite pages that a query of liteRust still needs. On Linux and macOS, they do
-/// not see each other's locks at all.
+/// and a checkpoint of SQLite fails while liteRust is reading. On Linux and macOS, they do not see
+/// each other's locks at all, so a query can fail or see changes that are too new.
 ///
 /// Only one thread can use it, so this does not compile:
 ///
