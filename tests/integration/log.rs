@@ -149,7 +149,7 @@ fn a_commit_that_was_cut_out_does_not_hide_a_deleted_log() {
 ///
 /// All frames are there, but SQLite writes the new end of the log into the `-shm` file only after
 /// the sync. So the other connections of SQLite never use these frames. Everybody else does.
-fn commit_without_an_end(db: &TempDb, sql: &str) {
+pub fn commit_without_an_end(db: &TempDb, sql: &str) {
     let name = format!("{}_copy", db.path().file_stem().unwrap().display());
     let copy = TempDb::new(&name);
     copy.write(&db.read());

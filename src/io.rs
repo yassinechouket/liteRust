@@ -37,6 +37,9 @@ pub enum FileName {
     Journal,
     /// The file that a writer locks. It ends in `-shm`, which is also where SQLite puts locks.
     Lock,
+    /// The file that the connections of a [`VersionStore`](crate::VersionStore) lock. It ends in
+    /// `-lock`. SQLite does not know it, so it never deletes it.
+    StoreLock,
 }
 
 /// A place with the files of one database.
@@ -223,6 +226,7 @@ impl RealDisk {
             FileName::RowLog => "-log",
             FileName::Journal => "-journal",
             FileName::Lock => "-shm",
+            FileName::StoreLock => "-lock",
         });
         path.into()
     }

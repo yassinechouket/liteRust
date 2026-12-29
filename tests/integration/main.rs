@@ -15,6 +15,7 @@ mod record;
 mod select;
 mod simulation;
 mod sql;
+mod store_lock;
 mod support;
 mod transaction;
 mod write;

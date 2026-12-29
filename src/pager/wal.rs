@@ -120,6 +120,15 @@ impl Wal {
         self.is_known_to_all
     }
 
+    /// Forgets all frames, so that the next [`look`](Self::look) reads the whole log.
+    ///
+    /// Usually, it checks only our last frame. But a shorter commit can replace the frames before.
+    pub(super) fn forget(&mut self) {
+        self.index.clear();
+        self.header = None;
+        self.end = End::default();
+    }
+
     /// Compares the log file with what we know, without using the result yet.
     pub(super) fn look(&mut self) -> Result<Look> {
         let mut header = None;
@@ -252,7 +261,8 @@ impl Wal {
         file.sync()?;
 
         end.page_count = Some(page_count);
-        // A writer has a lock on the `-shm` file, so SQLite does not have the log open now.
+        // A writer has a lock on the `-shm` file, and the file is empty. So SQLite has no list of
+        // the frames now, and must read ours to make one.
         self.is_known_to_all = true;
         self.header = Some(header);
         self.end = end;
@@ -298,9 +308,7 @@ impl Wal {
     /// This does not wait for the disk. If the old log comes back after a crash, it has the same
     /// pages as the database.
     pub(super) fn clear(&mut self) -> Result<()> {
-        self.index.clear();
-        self.header = None;
-        self.end = End::default();
+        self.forget();
         if let Some(file) = &mut self.file {
             file.set_size(0)?;
         }

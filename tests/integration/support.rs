@@ -89,7 +89,7 @@ impl TempDb {
     }
 
     fn remove_files(&self) {
-        for suffix in ["", "-wal", "-log", "-shm", "-journal"] {
+        for suffix in ["", "-wal", "-log", "-lock", "-shm", "-journal"] {
             let mut path = self.0.clone().into_os_string();
             path.push(suffix);
             // Most of these files do not exist.

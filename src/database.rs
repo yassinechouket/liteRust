@@ -22,8 +22,9 @@ use crate::{Error, Result};
 /// Many connections can read the same file while one of them changes it. Each query sees the
 /// state from its start, even if another connection commits while the query runs.
 ///
-/// Do not use the same file with SQLite at the same time. On Windows, the locks of both exclude
-/// each other. On Linux and macOS, they do not.
+/// Do not use the same file with SQLite at the same time. On Windows, only one of them can write,
+/// but SQLite can overwrite pages that a query of liteRust still needs. On Linux and macOS, they do
+/// not see each other's locks at all.
 ///
 /// Only one thread can use it, so this does not compile:
 ///
@@ -77,8 +78,9 @@ impl Database {
     /// `BEGIN` without this word starts a transaction that does not use the store. It can also
     /// change tables and indexes, but nobody else can commit before it ends.
     ///
-    /// Each thread needs its own connection. SQLite cannot open the file until the last one is
-    /// closed.
+    /// Each thread needs its own connection. SQLite cannot read the file until the last one is
+    /// closed. If SQLite has the file open at that moment, liteRust must open it once more later,
+    /// because the newest rows are still in the log of the store.
     ///
     /// # Errors
     ///

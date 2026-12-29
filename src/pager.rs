@@ -73,7 +73,7 @@ struct State {
     access: Access,
     /// How many [`Snapshot`]s exist.
     readers: usize,
-    /// The locked `-shm` file, if this connection belongs to a version store.
+    /// The locked `-lock` file, if this connection belongs to a version store.
     ///
     /// The store then decides who may write, and no other program can.
     store_lock: Option<Box<dyn File>>,

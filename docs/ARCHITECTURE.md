@@ -129,6 +129,7 @@ The rows of the store move into the B-trees when the row log is larger than 1 MB
 | `file.db-wal` | The log, with every page that has changed since then |
 | `file.db-shm` | Nothing. A writer locks this file, so there is only one at a time |
 | `file.db-log` | The row log, with every row that is in the version store and not in the pages yet. It is empty or missing if no store is open |
+| `file.db-lock` | Nothing. The connections of a version store lock this file, so there is only one store at a time |
 | `file.db-journal` | Old pages of a transaction that SQLite did not finish. We only look whether it is there |
 | a temporary file | Sorted runs of a query that does not fit into memory. It has a random name in the directory for temporary files, and disappears with the query |
 
@@ -136,7 +137,7 @@ A reader has a shared lock on `file.db`. A writer also has the lock on `file.db-
 
 A connection keeps the log open between its transactions, but it has no lock then, so SQLite can delete the log. At the start of each transaction, liteRust compares the change counter in `file.db` with the newest one that it knows from the log. If the database is older, the log is still needed, and nobody has deleted it. Otherwise, liteRust looks for the log again. This works only if no SQLite had the log open when we read our newest commit, so liteRust also checks that `file.db-shm` is empty. [Lesson 12b](lessons/12b-faster-commits.md) explains this rule.
 
-All connections of one version store together count as one writer. Each of them has a shared lock on `file.db-shm` as long as it is open, so nobody else can become the writer. The byte for the journal mode in the header is then 254, so SQLite does not open the file.
+Each connection of a version store has a shared lock on `file.db-lock` as long as it is open, so nobody else can open a second store. The byte for the journal mode in the header is then 254, so SQLite and ordinary connections of liteRust do not read or write the file. But SQLite can still open and close it, and then it deletes `file.db-wal` and `file.db-shm`. For this reason, the store has a file of its own for its lock, and it locks `file.db-shm` too each time it changes the pages. [Lesson 12](lessons/12-concurrent-writers.md#a-lock-that-sqlite-cannot-delete) shows what happened without this.
 
 ## Core types
 

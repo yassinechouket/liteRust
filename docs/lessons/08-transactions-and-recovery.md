@@ -381,6 +381,7 @@ It is tempting to write the first transaction directly into the new file, becaus
 | `a_checkpoint_waits_until_the_log_is_safe` | A writer was killed before its `sync`, and then the power fails during our checkpoint |
 | `a_failed_commit_does_not_disturb_readers` | A reader that saw a failed commit keeps its snapshot |
 | `a_lock_does_not_stay_after_an_error` | The disk cannot unlock a file, and other connections still go on |
+| `a_connection_without_a_lock_does_not_give_it_back` | A second writer gets an error, and its connection still works later |
 | `a_transaction_keeps_its_locks_after_a_failed_commit` | You can try the same commit again |
 | `a_statement_notices_a_table_that_somebody_has_just_created` | The tables change after a statement was compiled |
 | `a_reader_waits_for_a_checkpoint` | A short lock is no error for a reader |
@@ -403,7 +404,7 @@ After the changes, I ran the same simulation again. It made about 69,000 commits
 
 ## What is missing
 
-- **liteRust and SQLite at the same time.** On Windows, their locks exclude each other. On Linux and macOS, there are two kinds of locks that do not see each other. Use one program after the other there. Otherwise, the first log can still hide a change of SQLite.
+- **liteRust and SQLite at the same time.** Use one program after the other. On Windows, the locks make sure that only one of them writes. But SQLite does not know that liteRust is reading. When all frames of the log are in the database, SQLite writes the next ones over them, from the start of the log. A query of liteRust that still needs the old frames then fails, or returns wrong rows. On Linux and macOS, there are two kinds of locks that do not see each other at all, so the first log can also hide a change of SQLite.
 - **Waiting for a writer.** "database is locked" comes at once. SQLite can wait and try again, with `PRAGMA busy_timeout`.
 - **A checkpoint while others read.** SQLite can copy a part of the log while readers are active, because it knows which frame each reader needs. We wait until nobody reads. If there is always a reader, our log grows without a limit.
 - **Shared memory.** SQLite keeps the index of the log in the `-shm` file, and all connections use it. Each of our connections builds its own index. For us, the file is only something to lock, and it stays empty.

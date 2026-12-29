@@ -1231,6 +1231,22 @@ fn a_lock_does_not_stay_after_an_error() {
     assert!(error.to_string().contains("opened again"), "{error}");
 }
 
+/// Windows reports an error if we give back a lock that we do not have.
+#[test]
+fn a_connection_without_a_lock_does_not_give_it_back() {
+    let disk = TestDisk::with_database(TempDb::with_page_size("no_lock", 512).read());
+    let [mut first, mut second] = [(); 2].map(|()| Pager::new(Box::new(disk.clone())).unwrap());
+    first.begin_write().unwrap();
+    disk.fail_to_unlock(true);
+    disk.fail_to_open(true);
+    let error = second.begin_write().unwrap_err();
+    assert!(matches!(error, Error::Locked), "{error}");
+    disk.fail_to_unlock(false);
+    disk.fail_to_open(false);
+    first.rollback();
+    second.begin_write().unwrap();
+}
+
 #[test]
 fn a_transaction_keeps_its_locks_after_a_failed_commit() {
     let disk = TestDisk::with_database(TempDb::with_page_size("failed_locks", 512).read());

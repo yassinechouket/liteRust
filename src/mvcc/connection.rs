@@ -3,6 +3,11 @@
 //! The row log exists only while a store is open. The header of the database then has the mode
 //! [`JournalMode::Versions`], so nobody reads the B-trees without the log. After a crash, the next
 //! connection finds this mode, and moves the changes from the log into the B-trees.
+//!
+//! SQLite cannot read a file with this mode. But it can open and close it, and then it moves the
+//! page log into the database, as far as it knows this log. If we wrote a new transaction there in
+//! the meantime, it would be lost. So the store changes the B-trees only if no SQLite has the file
+//! open. Until then, the changes are safe in the row log.
 
 use std::cell::RefCell;
 use std::io;
@@ -143,6 +148,9 @@ impl Connection {
     pub(crate) fn begin_exclusive(&mut self, pager: &mut Pager) -> Result<()> {
         let turn = self.store.take_turn()?;
         merge(pager, self.log.as_mut(), &turn, JournalMode::Versions)?;
+        // From now on, no other connection can commit. So we need the lock now. If SQLite came
+        // before our first change, we would stop all others for nothing.
+        pager.begin_write()?;
         pager.begin();
         turn.make_exclusive();
         self.is_exclusive = true;
@@ -190,7 +198,8 @@ impl Connection {
         }
     }
 
-    /// Moves all changes into the B-trees. Returns false during an exclusive transaction.
+    /// Moves all changes into the B-trees. Returns false during an exclusive transaction, or if
+    /// another program has the files open.
     ///
     /// Other transactions can go on. They still have their snapshot of the old B-trees.
     pub(crate) fn checkpoint(&mut self, pager: &mut Pager) -> Result<bool> {
@@ -198,8 +207,10 @@ impl Connection {
             Err(Error::Locked) => return Ok(false),
             turn => turn?,
         };
-        merge(pager, self.log.as_mut(), &turn, JournalMode::Versions)?;
-        pager.checkpoint()
+        match merge(pager, self.log.as_mut(), &turn, JournalMode::Versions) {
+            Err(Error::Locked) => Ok(false),
+            result => result.and_then(|()| pager.checkpoint()),
+        }
     }
 
     fn has_large_log(&self) -> bool {
@@ -236,9 +247,11 @@ fn open_first(pager: &mut Pager, turn: &TurnGuard<'_>) -> Result<Box<dyn File>> 
     turn.start_store(end);
 
     // Others must be able to join. Nobody can change a lock in one step, so another program can
-    // come in between. It would then clear our log.
+    // come in between. It would then change the mode and clear our log, or only one of them if it
+    // crashes.
     pager.lock_for_store(Lock::Shared)?;
-    if log::read_start(log.as_mut())? != Some(end) {
+    let is_ours = log::read_start(log.as_mut())? == Some(end);
+    if !is_ours || journal_mode(pager)? != JournalMode::Versions {
         return Err(Error::Locked);
     }
     Ok(log)
@@ -269,7 +282,8 @@ fn recover_locked(pager: &mut Pager) -> Result<()> {
         let mut log = pager.open_row_log()?;
         let changes = log::read(log.as_mut())?;
         change_trees(pager, &changes, JournalMode::Wal)?;
-        // If this fails, nobody reads the log any more, because the mode has changed.
+        // If this fails, the old rows do no harm. The mode has changed, so nobody reads them, and
+        // the next store starts with an empty log.
         let _ = log.set_size(0);
     }
     Ok(())
@@ -293,6 +307,8 @@ fn merge(
 ) -> Result<()> {
     turn.store.lock().check_usable()?;
     turn.write_queue(log)?;
+    // This can fail for as long as a visitor stays, so do it before the long work.
+    pager.begin_write()?;
     let changes = turn.store.lock().unmerged();
     change_trees(pager, &changes, mode)?;
     turn.set_merged();
@@ -304,17 +320,15 @@ fn merge(
 
 /// Saves changes in the B-trees, all together or not at all.
 fn change_trees(pager: &mut Pager, changes: &Changes, mode: JournalMode) -> Result<()> {
-    if changes.is_empty() && journal_mode(pager)? == mode {
-        return Ok(());
-    }
-    let result = write_changes(pager, changes)
-        .and_then(|()| pager.set_journal_mode(mode))
-        .and_then(|()| pager.commit());
+    let result = write_changes(pager, changes, mode).and_then(|()| pager.commit());
     result.inspect_err(|_| pager.rollback())
 }
 
-fn write_changes(pager: &mut Pager, changes: &Changes) -> Result<()> {
+fn write_changes(pager: &mut Pager, changes: &Changes, mode: JournalMode) -> Result<()> {
     pager.begin_write()?;
+    if pager.header().journal_mode != mode {
+        pager.set_journal_mode(mode)?;
+    }
     let schema = Schema::read(pager)?;
     for (root, changes) in changes {
         let order = key_order(&schema, *root)?;

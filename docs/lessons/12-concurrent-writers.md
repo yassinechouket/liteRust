@@ -304,6 +304,42 @@ While a store is open, the newest rows are not in the B-trees. If SQLite opened 
 
 SQLite uses the numbers 1 and 2 at this place, and Turso uses 255. We use 254, because our log has another format than Turso's. When the last connection closes, it moves all rows into the B-trees, and writes the old number again. After that, SQLite can read the file as before.
 
+### A lock that SQLite cannot delete
+
+Only one store may work with a file at a time, so a store needs a lock. In my first version, all its connections had a shared lock on the `-shm` file, because every writer since [lesson 8](08-transactions-and-recovery.md#who-has-to-wait) locks this file. All tests passed. But the `-shm` file also belongs to SQLite:
+
+```text
+store A   has its lock on bank.db-shm
+SQLite    opens bank.db, and gets the error, because it does not know the number in the header
+SQLite    closes, and cleans up: it deletes bank.db-wal and bank.db-shm
+store B   creates a new bank.db-shm, and locks it without a problem
+```
+
+Now two stores change the same file, and each one overwrites the commits of the other. Store A still has its lock, but on a file that nobody can find any more. **A lock belongs to an open file, and not to its name.** It protects you only if nobody deletes the file.
+
+So a store now has a file of its own, with the ending `-lock`. It is always empty. SQLite does not know it, and leaves it alone. The `-log` file is already there, but it does not work for this: on Windows, a shared lock on a file forbids all writes to it, even your own. liteRust does not delete the `-lock` file either, because this would bring the bug back. Somebody can already have opened the file, and lock it a moment later.
+
+There was a second trap. SQLite can also stay open after its error:
+
+```text
+SQLite    opens bank.db, and reads the page log. It has 2 frames. Then SQLite gets the error, and stays open
+store A   moves all rows into the B-trees. These are 2 new frames in the page log, and the row log starts again
+SQLite    closes. It copies the 2 frames that it knows into the database, and deletes the page log
+```
+
+The new rows were in frames 3 and 4, and the row log does not have them any more. So they are gone. The page log needs the same rule as in [lesson 12b](12b-faster-commits.md#my-rule-was-wrong): nobody may write into it while SQLite has an old list of its frames. Ordinary writers always checked this, but a store checked it only once, when it opened. Now it locks the `-shm` file for each change of the B-trees, like all other writers. If SQLite is there, the rows stay in the row log, and move later.
+
+The third trap was in my own repair. SQLite cannot clean up if somebody is reading when it closes. On Windows, it then leaves the `-shm` file behind, with its list of frames. An ordinary writer stops when it finds such a list. But a store must be able to go on, so I let it ignore the list. An independent review showed what can happen then:
+
+```text
+store A   writes a commit into the page log. The old list in bank.db-shm does not have it
+SQLite    opens bank.db-shm. It tries to get the file for itself, because then it may clear the old list.
+          Another program has a lock at this moment, so SQLite believes the list
+SQLite    closes. It copies the frames in the list into the database, and deletes the page log
+```
+
+With real programs, 3 of 19 runs lost commits in this way. Now the store empties the `-shm` file before it writes. It may do this, because it has the lock, and this shows that no SQLite has the file open. **Do not ignore old data that another program can still believe. Remove it.**
+
 ## Rust ideas in this step
 
 **`Rc` stays inside, `Arc` is only between the threads.** The pager of each connection still uses `Rc` and `RefCell`. A connection cannot move to another thread, and it does not have to. Only the store is shared, so only the store has a `Mutex`. The compiler checks this. If you put an `Rc` into the store, the example with threads does not compile any more.
@@ -336,6 +372,12 @@ SQLite uses the numbers 1 and 2 at this place, and Turso uses 255. We use 254, b
 | `an_exclusive_transaction_wakes_up_those_who_can_go_on` | Who waits for the turn must hear that it is now `Exclusive` |
 | `concurrent_transactions_need_the_right_store` | Two stores for one file, or one store for two files |
 | `of_two_stores_that_start_together_only_one_works` | Another program comes in between two locks |
+| `a_visit_of_sqlite_does_not_let_a_second_store_in` | The lock is still there after SQLite has cleaned up |
+| `a_visitor_does_not_delete_newer_commits` | SQLite stays open while the store works, and then the computer crashes |
+| `sqlite_does_not_find_a_list_from_before_a_commit` | The third trap. Only on Windows |
+| `a_transaction_that_a_visitor_stops_does_not_stop_others` | `BEGIN` must fail at once if the transaction could not change anything |
+| `a_store_does_not_start_without_its_mode` | While a store starts, a repair by another connection stops in the middle |
+| `visits_at_any_time_lose_no_commit` | Two connections and up to two visitors do 600 random things, with crashes in between |
 | `one_of_the_connections_is_the_last_one` | Two connections close at the same time, and one of them must clean up |
 | `only_the_last_connection_empties_the_logs` | Who has left the store does not touch the files any more |
 | `a_file_of_another_program_stays_as_it_is` | A file with the ending `-log` that is not ours |
@@ -397,7 +439,8 @@ If all threads want the same row, nothing gets faster. Then seven of eight attem
 - **Serializable transactions.** The store does not know what a transaction has read.
 - **Several versions of tables.** Turso allows `CREATE TABLE` in a concurrent transaction. We need the whole database for ourselves.
 - **More than one process.** The store is in the memory of one process. A second process gets the error "database is locked".
-- **A visit of SQLite.** While a store is open, do not open the file with SQLite. SQLite gets an error, but when it closes, it deletes the `-shm` file with our lock. Then a second process can open its own store, and commits are lost.
+- **A visitor that stays.** As long as SQLite has the file open, no rows can move into the B-trees. The log and the store grow, and `CREATE TABLE` and `BEGIN` return an error. If the store closes in this time, its rows stay in the row log. SQLite can read the file again only after liteRust has opened it once more.
+- **SQLite next to a store on Linux and macOS.** There, the two programs do not see each other's locks, as [lesson 8](08-transactions-and-recovery.md#what-is-missing) explains. If SQLite closes the file at the wrong moment, it can still change the pages under a running transaction. So open the file with SQLite only after the store is closed.
 - **A commit that does not hold up the others.** The search for conflicts is behind one lock. Exercise 4 is about this.
 - **A check of the index.** Without a store, a change notices if an index does not have the old entry, and reports a damaged database. With a store, it only notes that this entry is deleted.
 - **Savepoints.** `SAVEPOINT` could undo a part of a transaction. A statement that fails already does this on its own.

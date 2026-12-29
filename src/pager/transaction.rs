@@ -22,8 +22,10 @@
 //! change counter. So if SQLite knows our newest commit, and the counter in the database file is
 //! older than ours, the log is still the right one.
 //!
-//! The connections of a version store share the lock on the `-shm` file for as long as they are
-//! open. This keeps all other writers out, and the store chooses the writer among them.
+//! The connections of a version store share the lock on a third file for as long as they are open,
+//! the `-lock` file. This keeps other stores out, and the header keeps everybody else out. They
+//! cannot use the `-shm` file for this, because SQLite deletes it, even if it cannot read the
+//! database. To change the log, they lock the `-shm` file like all other writers.
 
 use std::collections::HashMap;
 use std::mem;
@@ -50,8 +52,8 @@ pub(super) enum Access {
     None,
     /// We have a snapshot, and a shared lock on the database keeps it valid.
     Read,
-    /// We are also the only writer. This is the locked file, if we need one.
-    Write(Option<Box<dyn File>>),
+    /// We are also the only writer. This is the locked file.
+    Write(Box<dyn File>),
 }
 
 /// The parts of the database's state that are not in its pages.
@@ -120,18 +122,21 @@ impl Pager {
     }
 
     fn open_snapshot(&self) -> Result<()> {
-        let mut state = self.state.borrow_mut();
-        state.check_usable()?;
-        if !matches!(state.access, Access::None) {
-            return Ok(());
+        if self.has_snapshot() {
+            return self.state.borrow().check_usable();
         }
-        lock_for_reading(state.file.as_mut())?;
-        state.access = Access::Read;
-        let result = state.refresh_for_use();
+        self.state.borrow_mut().lock_database()?;
+        let result = self.refresh_snapshot();
         if result.is_err() {
-            state.release();
+            self.state.borrow_mut().release();
         }
-        self.set_mark(result?);
+        result
+    }
+
+    /// Moves to the newest state. We must have a lock on the database, and nobody may be reading.
+    fn refresh_snapshot(&self) -> Result<()> {
+        let mark = self.state.borrow_mut().refresh_for_use()?;
+        self.set_mark(mark);
         Ok(())
     }
 
@@ -171,24 +176,15 @@ impl Pager {
             Access::Read => true,
             Access::None => false,
         };
-        // Get the lock before the snapshot, because then the snapshot is certainly the newest.
-        let mut lock = self.lock_for_writing()?;
-        let result = self.open_snapshot().and_then(|()| {
-            self.check_supports_changes()?;
-            if had_snapshot {
-                self.state.get_mut().check_newest()?;
-            }
-            Ok(())
-        });
+        let result = self.lock_newest_state(had_snapshot);
         let state = self.state.get_mut();
         match result {
-            Ok(()) => {
+            Ok(lock) => {
                 state.access = Access::Write(lock);
                 Ok(())
             }
             Err(err) => {
-                unlock(&mut lock);
-                if !had_snapshot {
+                if !had_snapshot && matches!(state.access, Access::Read) {
                     state.release();
                 }
                 Err(err)
@@ -196,15 +192,57 @@ impl Pager {
         }
     }
 
-    /// Locks the `-shm` file, except if our version store has already done it.
-    fn lock_for_writing(&mut self) -> Result<Option<Box<dyn File>>> {
-        if self.state.get_mut().store_lock.is_some() {
-            return Ok(None);
+    /// Gets the lock for writing, and a snapshot that is certainly the newest.
+    fn lock_newest_state(&mut self, had_snapshot: bool) -> Result<Box<dyn File>> {
+        let state = self.state.get_mut();
+        if state.store_lock.is_some() && !had_snapshot {
+            // On Windows, SQLite then cannot delete the file that we lock next.
+            state.lock_database()?;
         }
-        self.lock_writers(Lock::Exclusive).map(Some)
+        let mut lock = self.lock_for_writing()?;
+        let result = self.find_newest_state(had_snapshot);
+        if result.is_err() {
+            unlock(lock.as_mut());
+        }
+        result.map(|()| lock)
     }
 
-    /// Joins a version store, or changes the lock that keeps other writers out.
+    /// Nobody else can commit now, so the state that we find stays the newest.
+    fn find_newest_state(&mut self, had_snapshot: bool) -> Result<()> {
+        self.state.get_mut().lock_database()?;
+        if !had_snapshot {
+            self.refresh_snapshot()?;
+        }
+        self.check_supports_changes()?;
+        if had_snapshot {
+            self.state.get_mut().check_newest()?;
+        }
+        Ok(())
+    }
+
+    /// Locks the `-shm` file, so that we are the only writer.
+    ///
+    /// SQLite has its own locks inside this file. On Windows, they exclude ours. On Unix, the
+    /// two kinds do not see each other, but SQLite deletes the file when it is done.
+    fn lock_for_writing(&mut self) -> Result<Box<dyn File>> {
+        let mut lock = self.lock_file(FileName::Lock, Lock::Exclusive)?;
+        if lock.size()? > 0 {
+            let state = self.state.get_mut();
+            if !state.can_clean_up() {
+                return Err(Error::Unsupported(
+                    "changing a database while SQLite uses it, or after a crash of SQLite",
+                ));
+            }
+            // The next SQLite could believe that the old list of frames is still complete. It would
+            // then delete the log without our commit.
+            lock.set_size(0)?;
+            // After a crash, SQLite can have written over a commit that we know.
+            state.wal.forget();
+        }
+        Ok(lock)
+    }
+
+    /// Joins a version store, or changes the lock that keeps other stores out.
     ///
     /// # Errors
     ///
@@ -212,13 +250,15 @@ impl Pager {
     /// an error, we have no lock.
     pub(crate) fn lock_for_store(&mut self, lock: Lock) -> Result<()> {
         self.unlock_for_store();
-        self.state.get_mut().store_lock = Some(self.lock_writers(lock)?);
+        self.state.get_mut().store_lock = Some(self.lock_file(FileName::StoreLock, lock)?);
         Ok(())
     }
 
     /// Gives back the lock of [`lock_for_store`](Self::lock_for_store).
     pub(crate) fn unlock_for_store(&mut self) {
-        unlock(&mut self.state.get_mut().store_lock);
+        if let Some(mut lock) = self.state.get_mut().store_lock.take() {
+            unlock(lock.as_mut());
+        }
     }
 
     /// Leaves the version store. After this, the files belong to the others, so there will be no
@@ -233,27 +273,18 @@ impl Pager {
         self.state.borrow().condition == Condition::Lost
     }
 
-    /// Locks the `-shm` file.
-    ///
-    /// SQLite has its own locks inside this file. On Windows, they exclude ours. On Unix, the
-    /// two kinds do not see each other, but SQLite deletes the file when it is done.
-    fn lock_writers(&mut self, kind: Lock) -> Result<Box<dyn File>> {
+    fn lock_file(&mut self, name: FileName, lock: Lock) -> Result<Box<dyn File>> {
         let state = self.state.get_mut();
         if state.file.is_read_only() {
             return Err(Error::Unsupported(
                 "changing a file without the permission to write",
             ));
         }
-        let mut lock = state.disk.create(FileName::Lock)?;
-        if !lock.try_lock(kind)? {
+        let mut file = state.disk.create(name)?;
+        if !file.try_lock(lock)? {
             return Err(Error::Locked);
         }
-        if lock.size()? > 0 {
-            return Err(Error::Unsupported(
-                "changing a database while SQLite uses it, or after a crash of SQLite",
-            ));
-        }
-        Ok(lock)
+        Ok(file)
     }
 
     /// Saves all changes, and ends the transaction.
@@ -390,7 +421,7 @@ impl Pager {
             Ok(mark)
         });
         state.release();
-        unlock(&mut lock);
+        unlock(lock.as_mut());
         self.set_mark(result?);
         Ok(true)
     }
@@ -425,6 +456,29 @@ impl State {
             return Err(Error::must_open_again());
         }
         Ok(())
+    }
+
+    /// Gets a shared lock on the database, if we have none yet.
+    fn lock_database(&mut self) -> Result<()> {
+        self.check_usable()?;
+        if matches!(self.access, Access::None) {
+            lock_for_reading(self.file.as_mut())?;
+            self.access = Access::Read;
+        }
+        Ok(())
+    }
+
+    /// Returns true if we may empty the `-shm` file, and read the log again. We must have the lock.
+    ///
+    /// If somebody is reading when SQLite closes, it leaves the file behind. On Windows, our lock
+    /// shows that SQLite is gone, because it keeps a lock while it has the file open. But it closes
+    /// this file before it deletes it. An ordinary writer is not reading yet, so it could now have
+    /// the lock on a deleted file, and the next writer would lock a new one.
+    ///
+    /// An older snapshot of ours still needs the frames that it knows, so there must be none.
+    fn can_clean_up(&self) -> bool {
+        let is_reading = self.in_transaction || self.readers > 0;
+        cfg!(windows) && self.store_lock.is_some() && !is_reading
     }
 
     /// Like [`refresh`](Self::refresh), but an unfinished transaction of SQLite is an error.
@@ -653,7 +707,7 @@ impl State {
         // The next snapshot can have newer versions of these pages.
         self.reads.clear();
         if let Access::Write(mut lock) = mem::replace(&mut self.access, Access::None) {
-            unlock(&mut lock);
+            unlock(lock.as_mut());
         }
         if self.file.unlock().is_err() {
             match self.disk.open(FileName::Database) {
@@ -665,10 +719,8 @@ impl State {
 }
 
 /// Gives a lock back. After an error, closing the file does the same.
-fn unlock(lock: &mut Option<Box<dyn File>>) {
-    if let Some(mut file) = lock.take() {
-        let _ = file.unlock();
-    }
+fn unlock(file: &mut dyn File) {
+    let _ = file.unlock();
 }
 
 /// Gets a shared lock. A checkpoint can be in the way, but only for a short time.

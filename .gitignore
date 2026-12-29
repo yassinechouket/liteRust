@@ -3,4 +3,5 @@
 *.db-wal
 *.db-shm
 *.db-log
+*.db-lock
 __pycache__/
