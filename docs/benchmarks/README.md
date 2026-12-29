@@ -10,6 +10,7 @@ Each step that changes the speed has its own page. A page keeps the numbers of i
 | [Step 11. Async I/O](step-11-async-io.md) | Up to 16 scans at the same time, with pages from the SSD and from memory | 16 scans on one thread are five times as fast as one after the other, if they wait for the SSD |
 | [Step 12. Concurrent writers](step-12-concurrent-writers.md) | Up to 16 threads that change rows at the same time | 16 threads make 6,400 safe commits per second. SQLite makes 820 |
 | [Step 12b. Faster commits](step-12b-faster-commits.md) | One writer, before and after | 1.6 times as many commits per second, and short queries in half of the time |
+| [The check in the log](step-08-log-check.md) | Reads from the log, before and after a bug fix of step 8 | The fix costs 5 µs for a page from the log, and nothing for a page in the cache |
 
 ## Progress
 

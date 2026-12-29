@@ -147,17 +147,18 @@ This costs almost nothing. A writer must check anyway that `-shm` is empty. A re
 This happens at the start of each transaction, when we have the shared lock on the database file:
 
 ```rust
+let mut can_keep_file = false;
 if self.wal.is_known_to_all() && self.wal.frames() > 0 && self.is_database_older()? {
     let look = self.wal.look()?;
     if look.is_unchanged() {
         return Ok(look);
     }
-    if look.is_continued() {
-        self.check_who_knows_log()?;
-        return Ok(look);
-    }
+    can_keep_file = look.is_continued();
 }
-self.wal.set_file(self.disk.open(FileName::Log)?);
+if !can_keep_file {
+    self.wal.set_file(self.disk.open(FileName::Log)?);
+}
+self.look_at_log_and_list()
 ```
 
 There are three conditions. If one of them is not true, we look for the log by its name, as before. This is always correct, only slower.
@@ -178,7 +179,28 @@ After this, the shared lock protects us. Nobody can make a checkpoint or delete 
 
 **Deleting files by hand.** The rule says what SQLite and liteRust do. It cannot see a person who deletes or replaces `file.db-wal` while a program has the database open. SQLite has [the same limit](https://www.sqlite.org/howtocorrupt.html#_unlinking_or_renaming_a_database_file_while_in_use).
 
-**Reading next to a crash of SQLite.** Take the story from above again, but A does not close. It writes a shorter commit over the frames of B. The last frame of B is still there, and we look only at this one, so we miss the commit of A until A closes. This is not new, and it can only happen if both programs use the file at the same time.
+## A shorter commit
+
+There was another problem in the same story, and it is older than this step. This time, A does not close. It writes a shorter commit over the first frames of B:
+
+```text
+SQLite B  is killed. Its commit is in frames 5, 6, and 7, but not in the list of SQLite
+liteRust  reads frames 1 to 7
+SQLite A  writes a commit into frame 5
+liteRust  looks at the last frame that it knows. Frame 7 is still the same, so "nothing has changed"
+```
+
+Usually, the last frame is enough, because its checksum covers everything before it. But it was calculated with the old frame 5.
+
+So liteRust now remembers one of three things about its snapshot, and not only yes or no:
+
+| `Known` | Meaning | What follows |
+|---|---|---|
+| `ToAll` | SQLite has no list, so it must read the whole log first | We can keep the log open |
+| `Listed` | The last checksum in the list of SQLite is the end of our snapshot | The last frame is enough. SQLite can [start the log again](08-transactions-and-recovery.md#when-sqlite-starts-the-log-again), but only after it has copied all of our frames |
+| `No` | We have read a commit that is perhaps not in the list | We read the whole log again at the next start |
+
+**Look twice at the list.** `ToAll` needs an empty `-shm` file, but one look is not enough. The review of this change found a story with three programs. We read the log. SQLite writes a commit and closes. Another SQLite starts, empties `-shm` for its own new list, and is killed. Now we find an empty file, and believe that everybody will read what we have read, but the log has already changed. So the file must be empty before we read the log, and also after it. At the end, the header of the log must still be the same.
 
 ## How this step is tested
 
